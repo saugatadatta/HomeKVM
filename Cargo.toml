@@ -30,7 +30,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "io-u
 toml = "0.8"
 tray-icon = "0.27"
 # COM objects for pasting files (IDataObject, IStream); see vfiles.rs.
-windows-core = "0.58"
+windows-core = "0.100"
 windows = { version = "0.58", features = [
     "implement",
     "ApplicationModel",
