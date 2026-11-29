@@ -258,8 +258,6 @@ mod real {
         let (side, y) = match place {
             Some((Edge::Left, y)) => (1, y),
             Some((Edge::Right, y)) => (2, y),
-            Some((Edge::Top, y)) => (3, y),
-            Some((Edge::Bottom, y)) => (4, y),
             None => (0, 0.0),
         };
         post(WM_RELEASE, side, (y.clamp(0.0, 1.0) * 1_000_000.0) as isize);
@@ -377,7 +375,6 @@ mod real {
         }
     }
 
-    /// Park the cursor in the middle of the main screen, hidden, while input goes elsewhere.
     /// Control moved to another PC: hide the cursor under our small window, and give that
     /// window the keyboard. Windows doesn't show a hook the keys meant for some windows
     /// (one running as administrator, for one), so with our own window in front every
@@ -463,13 +460,8 @@ mod real {
         if side != 0 {
             let (l, t, w, h) = desktop();
             let along = y as f32 / 1_000_000.0;
-            let (x, y) = match side {
-                1 => (l + 1, t + (along * (h - 1) as f32) as i32),
-                2 => (l + w - 2, t + (along * (h - 1) as f32) as i32),
-                3 => (l + (along * (w - 1) as f32) as i32, t + 1),
-                _ => (l + (along * (w - 1) as f32) as i32, t + h - 2),
-            };
-            SetCursorPos(x, y);
+            let x = if side == 1 { l + 1 } else { l + w - 2 };
+            SetCursorPos(x, t + (along * (h - 1) as f32) as i32);
         }
         HOOKS.with(|h| h.borrow_mut().cooldown = Some(Instant::now() + COOLDOWN));
     }
@@ -610,11 +602,8 @@ mod real {
             };
             let delay = if EDGE_DELAY.load(SeqCst) { Duration::from_millis(200) } else { Duration::ZERO };
             if now - since >= delay {
-                // The position along that edge, 0..1.
-                let along = match edge {
-                    Edge::Left | Edge::Right => (pt.y - t) as f32 / (h - 1) as f32,
-                    Edge::Top | Edge::Bottom => (pt.x - l) as f32 / (w - 1) as f32,
-                };
+                // The position down that edge, 0..1.
+                let along = (pt.y - t) as f32 / (h - 1) as f32;
                 send(Local::EdgePush { edge, y: along.clamp(0.0, 1.0) });
                 self.edge_since = None;
                 self.cooldown = Some(now + COOLDOWN);
@@ -690,17 +679,17 @@ mod real {
     pub fn inject_enter(edge: Edge, along: f32) {
         let (l, t, w, h) = desktop();
         let along = along.clamp(0.0, 1.0) as f64;
-        let (x, y) = match edge {
-            Edge::Left => (l as f64 + 1.0, t as f64 + along * (h - 1) as f64),
-            Edge::Right => ((l + w) as f64 - 2.0, t as f64 + along * (h - 1) as f64),
-            Edge::Top => (l as f64 + along * (w - 1) as f64, t as f64 + 1.0),
-            Edge::Bottom => (l as f64 + along * (w - 1) as f64, (t + h) as f64 - 2.0),
+        let x = match edge {
+            Edge::Left => l as f64 + 1.0,
+            Edge::Right => (l + w) as f64 - 2.0,
         };
+        let y = t as f64 + along * (h - 1) as f64;
         *target() = Some(Target { x, y, keys: HashSet::new(), buttons: HashSet::new() });
         move_to(x, y);
     }
 
-    /// Move by a delta. Returns the edge pushed past, if any, and the position along it.
+    /// Move by a delta. Returns the side edge pushed past, if any, and the position down
+    /// it. The top and bottom edges lead nowhere: the cursor just stops there.
     pub fn inject_move(dx: i32, dy: i32) -> Option<(Edge, f32)> {
         let (l, t, w, h) = desktop();
         let mut guard = target();
@@ -712,10 +701,6 @@ mod real {
             Some(Edge::Left)
         } else if tg.x > max_x {
             Some(Edge::Right)
-        } else if tg.y < min_y {
-            Some(Edge::Top)
-        } else if tg.y > max_y {
-            Some(Edge::Bottom)
         } else {
             None
         };
@@ -724,13 +709,7 @@ mod real {
         let (x, y) = (tg.x, tg.y);
         drop(guard);
         move_to(x, y);
-        over.map(|edge| {
-            let along = match edge {
-                Edge::Left | Edge::Right => (y - min_y) / (h - 1) as f64,
-                Edge::Top | Edge::Bottom => (x - min_x) / (w - 1) as f64,
-            };
-            (edge, along as f32)
-        })
+        over.map(|edge| (edge, ((y - min_y) / (h - 1) as f64) as f32))
     }
 
     pub fn inject_button(b: u8, down: bool) {

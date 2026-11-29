@@ -244,25 +244,19 @@ struct Inner {
     controlled_by: Option<String>,
 }
 
-/// Which PC gets this PC's input, and where it sits.
+/// Which PC gets this PC's input, and where it sits in the row: 1 is next to this PC
+/// on the right, -1 on the left, and so on outward.
 struct Control {
     target: String,
-    at: Place,
+    at: i32,
 }
 
-/// Where a paired PC sits in the row: 1 is next to this PC on the right, -1 on the
-/// left, and so on outward.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Place {
-    Row(i32),
-}
-
-/// The paired PC at a place in the layout.
-fn peer_at(layout: &Layout, at: Place) -> Option<String> {
+/// The paired PC at a place in the row.
+fn peer_at(layout: &Layout, at: i32) -> Option<String> {
     match at {
-        Place::Row(p) if p > 0 => layout.right.get(p as usize - 1).cloned(),
-        Place::Row(p) if p < 0 => layout.left.get((-p) as usize - 1).cloned(),
-        Place::Row(_) => None,
+        p if p > 0 => layout.right.get(p as usize - 1).cloned(),
+        p if p < 0 => layout.left.get(p.unsigned_abs() as usize - 1).cloned(),
+        _ => None,
     }
 }
 
@@ -908,14 +902,8 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
     match msg {
         Msg::Move { dx, dy } if from_controller => {
             if let Some((edge, y)) = input::inject_move(dx, dy) {
-                // Pushed past one of this screen's edges: tell the controller.
-                let (dir, vertical) = match edge {
-                    Edge::Left => (-1, false),
-                    Edge::Right => (1, false),
-                    Edge::Top => (-1, true),
-                    Edge::Bottom => (1, true),
-                };
-                inner.send(id, Msg::Overflow { dir, y, vertical });
+                // Pushed past this screen's left or right edge: tell the controller.
+                inner.send(id, Msg::Overflow { dir: edge.dir() as i8, y, vertical: false });
             }
         }
         Msg::Button { b, down } if from_controller => input::inject_button(b, down),
@@ -949,32 +937,25 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                 changed = true;
             }
         }
-        Msg::Overflow { dir, y, vertical } => {
-            if to_target {
-                let from = inner.control.as_ref().map(|c| c.at).unwrap_or(Place::Row(0));
-                match (from, vertical) {
-                    (Place::Row(p), false) => {
-                        let pos = p + dir as i32;
-                        if pos == 0 {
-                            // Back home: the cursor appears at the edge facing that PC.
-                            let edge = if p > 0 { Edge::Right } else { Edge::Left };
-                            inner.stop_control(Some((edge, y)));
-                        } else if let Some(next) =
-                            peer_at(&net.shared.layout(), Place::Row(pos)).filter(|n| inner.online(n))
-                        {
-                            // On along the row to the next PC.
-                            inner.send(id, Msg::Leave);
-                            let edge = if dir > 0 { Edge::Left } else { Edge::Right };
-                            inner.send(&next, Msg::Enter { edge, y });
-                            inner.control = Some(Control { target: next, at: Place::Row(pos) });
-                        }
-                    }
-                    // Its top and bottom edges lead nowhere: the cursor just stops there.
-                    _ => {}
-                }
+        // Only one step left or right; top and bottom edges (older versions) lead nowhere.
+        Msg::Overflow { dir, y, vertical } if to_target && !vertical && (dir == -1 || dir == 1) => {
+            let p = inner.control.as_ref().map_or(0, |c| c.at);
+            let pos = p + dir as i32;
+            if pos == 0 {
+                // Back home: the cursor appears at the edge facing that PC.
+                let edge = if p > 0 { Edge::Right } else { Edge::Left };
+                inner.stop_control(Some((edge, y)));
+                changed = true;
+            } else if let Some(next) = peer_at(&net.shared.layout(), pos).filter(|n| inner.online(n)) {
+                // On along the row to the next PC.
+                inner.send(id, Msg::Leave);
+                let edge = if dir > 0 { Edge::Left } else { Edge::Right };
+                inner.send(&next, Msg::Enter { edge, y });
+                inner.control = Some(Control { target: next, at: pos });
                 changed = true;
             }
         }
+        Msg::Overflow { .. } => {}
         Msg::TakeOver => {
             if to_target {
                 inner.stop_control(None);
@@ -1040,14 +1021,9 @@ fn on_local(net: &Arc<Net>, event: Local) {
         }
         Local::EdgePush { edge, y } => {
             let busy = target.is_some() || inner.controlled_by.is_some() || net.shared.paused();
-            let at = match edge {
-                Edge::Left => Some(Place::Row(-1)),
-                Edge::Right => Some(Place::Row(1)),
-                // Only the left and right edges lead to other PCs.
-                Edge::Top | Edge::Bottom => None,
-            };
-            let next = at.and_then(|at| peer_at(&net.shared.layout(), at)).filter(|id| inner.online(id));
-            if let (false, Some(id), Some(at)) = (busy, next, at) {
+            let at = edge.dir();
+            let next = peer_at(&net.shared.layout(), at).filter(|id| inner.online(id));
+            if let (false, Some(id)) = (busy, next) {
                 inner.control = Some(Control { target: id.clone(), at });
                 input::capture();
                 // Leaving through this screen's right edge arrives through the other's left.

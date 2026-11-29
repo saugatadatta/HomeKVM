@@ -29,7 +29,7 @@ pub enum Msg {
 
     // ---- Keyboard and mouse sharing (only between paired PCs) ----
     /// Controller -> target: input now goes to you; show the cursor at `edge`, `y` (0..1)
-    /// along it (down a left/right edge, across a top/bottom edge).
+    /// down it.
     Enter { edge: Edge, y: f32 },
     /// Controller -> target: input goes elsewhere now; release any held keys and buttons.
     Leave,
@@ -41,27 +41,26 @@ pub enum Msg {
     Wheel { d: i32, h: bool },
     /// A key by scan code (layout-independent), with the virtual key as a fallback.
     Key { vk: u16, sc: u16, ext: bool, down: bool },
-    /// Target -> controller: the cursor was pushed past my left (-1) or right (+1) edge,
-    /// or with `vertical`, past my top (-1) or bottom (+1) edge. `y` is the position along
-    /// that edge (0..1). Older versions don't send `vertical`.
+    /// Target -> controller: the cursor was pushed past my left (-1) or right (+1) edge.
+    /// `y` is the position down that edge (0..1). Versions 0.10.0 to 0.10.5 also reported
+    /// the top and bottom edges with `vertical`; those lead nowhere and are ignored.
     Overflow {
         dir: i8,
         y: f32,
-        #[serde(default)]
+        #[serde(default, skip_serializing)]
         vertical: bool,
     },
     /// Target -> controller: someone is using my own keyboard or mouse; stop sending.
     TakeOver,
 }
 
-/// One edge of a screen (the whole desktop across all monitors).
+/// A side edge of a screen (the whole desktop across all monitors). PCs sit to the left
+/// and right only.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
     Left,
     Right,
-    Top,
-    Bottom,
 }
 
 impl Edge {
@@ -71,8 +70,14 @@ impl Edge {
         match self {
             Edge::Left => Edge::Right,
             Edge::Right => Edge::Left,
-            Edge::Top => Edge::Bottom,
-            Edge::Bottom => Edge::Top,
+        }
+    }
+
+    /// -1 for left, +1 for right: the step along the row of PCs.
+    pub fn dir(self) -> i32 {
+        match self {
+            Edge::Left => -1,
+            Edge::Right => 1,
         }
     }
 }
