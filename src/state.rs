@@ -4,7 +4,6 @@ use std::sync::Mutex;
 
 /// What the tray dot and the status pill show.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code)] // Attention: for problems such as a blocked firewall (later).
 pub enum Status {
     /// At least one paired PC is connected; the mouse is here.
     Connected,
@@ -14,7 +13,7 @@ pub enum Status {
     NotConnected,
     /// Sharing is paused.
     Paused,
-    /// Something needs the user (pairing failed, firewall, ...).
+    /// Another PC asks to pair: its user is waiting for this PC's user.
     Attention,
 }
 
@@ -25,7 +24,7 @@ impl Status {
             Status::Away => "Using another PC",
             Status::NotConnected => "Not connected",
             Status::Paused => "Paused",
-            Status::Attention => "Needs attention",
+            Status::Attention => "Pairing request",
         }
     }
 
@@ -35,7 +34,7 @@ impl Status {
             Status::Away => "mouse and keys are on another PC",
             Status::NotConnected => "no paired PC online yet",
             Status::Paused => "sharing is off until you resume",
-            Status::Attention => "open HomeKVM to see what's wrong",
+            Status::Attention => "another PC wants to pair: open HomeKVM",
         }
     }
 
@@ -64,6 +63,8 @@ pub struct PeerView {
     /// Shares its keyboard and mouse (can act as the "server").
     pub shares: bool,
     pub addr: Option<String>,
+    /// Its user clicked Pair for this PC; this PC's user can click Pair to go on.
+    pub wants_to_pair: bool,
 }
 
 /// A pairing waiting for the user to compare codes.
@@ -71,8 +72,10 @@ pub struct PeerView {
 pub struct PairingView {
     pub id: String,
     pub name: String,
-    /// "482 913"
-    pub code: String,
+    /// The other PC's ID in four groups ("7F3A 9C21 04BE 77D2"), to tell PCs apart.
+    pub short_id: String,
+    /// "482 913", once both PCs have taken part (None while waiting for the other PC).
+    pub code: Option<String>,
     /// The other PC asked.
     pub incoming: bool,
     /// This PC already confirmed; waiting for the other one.
@@ -183,6 +186,8 @@ impl Shared {
             Status::Paused
         } else if net.controlling.is_some() {
             Status::Away
+        } else if net.peers.iter().any(|p| p.wants_to_pair) {
+            Status::Attention
         } else if net.peers.iter().any(|p| p.paired && p.connected) {
             Status::Connected
         } else {

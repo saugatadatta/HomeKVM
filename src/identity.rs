@@ -46,6 +46,15 @@ pub fn is_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The first 64 bits of an ID in four groups, "7F3A 9C21 04BE 77D2": enough to tell
+/// PCs with the same name apart.
+pub fn grouped(id: &str) -> String {
+    if id.len() < 16 || !id.is_ascii() {
+        return "?".into();
+    }
+    id.as_bytes()[..16].chunks(4).map(|c| String::from_utf8_lossy(c).to_uppercase()).collect::<Vec<_>>().join(" ")
+}
+
 /// "7F3A…C2D1" for showing an ID to people.
 pub fn short(id: &str) -> String {
     if id.len() < 8 || !id.is_ascii() {

@@ -17,9 +17,22 @@ pub enum Msg {
         paired: bool,
         #[serde(default)]
         shares: bool,
+        /// Protocol version: 2 since HomeKVM 0.11 (pairing with commit and reveal).
+        /// Older versions don't send it.
+        #[serde(default = "version_one")]
+        v: u32,
     },
-    /// "Let's pair": the receiver shows the code and asks its user.
+    /// How versions before 0.11 asked to pair. Answered with PairReject: both PCs need
+    /// 0.11 or later to pair.
     PairRequest,
+    /// Pairing, step 1, from the PC whose user clicked Pair: the hash of a random value
+    /// (hex). The other PC's user has to click Pair too before anything else happens.
+    PairStart { commit: String },
+    /// Step 2, from the other PC once its user clicked Pair: its own random value (hex).
+    PairNonce { nonce: String },
+    /// Step 3, from the first PC: the random value it committed to. Both PCs now show
+    /// the code.
+    PairReveal { nonce: String },
     /// The sender's user confirmed the codes match.
     PairAccept,
     /// The sender's user cancelled (or pairing timed out).
@@ -52,6 +65,13 @@ pub enum Msg {
     },
     /// Target -> controller: someone is using my own keyboard or mouse; stop sending.
     TakeOver,
+}
+
+/// This version's protocol (see `Msg::Hello`).
+pub const VERSION: u32 = 2;
+
+fn version_one() -> u32 {
+    1
 }
 
 /// A side edge of a screen (the whole desktop across all monitors). PCs sit to the left

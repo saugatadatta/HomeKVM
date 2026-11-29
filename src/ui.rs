@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RESCAN: Duration = Duration::from_secs(3);
+/// "Codes match" can be clicked once the code has been on screen this long.
+const CONFIRM_DELAY: Duration = Duration::from_millis(1500);
 /// Space around the window's content.
 const MARGIN: f32 = 18.0;
 /// Space between the two columns, and between cards in a column.
@@ -172,6 +174,8 @@ pub struct App {
     view: NetView,
     /// "Forget" was clicked once for this PC; waiting for the second click.
     confirm_forget: Option<String>,
+    /// The pairing code on screen and since when (for `CONFIRM_DELAY`).
+    code_shown: Option<(String, String, Instant)>,
     /// The "share my keyboard and mouse" value last told to the network side.
     sent_sharing: Option<bool>,
     /// Each column's height without growing, measured last frame. The shorter column's
@@ -244,6 +248,7 @@ impl App {
             net,
             view: NetView::default(),
             confirm_forget: None,
+            code_shown: None,
             sent_sharing: None,
             left_natural: 0.0,
             right_natural: 0.0,
@@ -568,19 +573,49 @@ impl App {
             .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let title = if pairing.incoming {
-                    format!("{} wants to pair with this PC", pairing.name)
-                } else {
-                    format!("Pairing with {}", pairing.name)
-                };
+                let title = format!("Pairing with {}", pairing.name);
                 ui.label(RichText::new(title).font(semibold(13.0)).color(p.tx));
-                ui.label(RichText::new("Check that both PCs show the same code.").size(12.0).color(p.tx2));
-                ui.label(RichText::new(&pairing.code).size(28.0).monospace().color(p.tx));
+                ui.label(RichText::new(format!("ID {}", pairing.short_id)).size(11.0).monospace().color(p.tx3));
+                // "Codes match" works only after the code has been on screen for a moment,
+                // so a click meant for something else can't trust a PC by accident.
+                let shown_for = match (&pairing.code, &self.code_shown) {
+                    (Some(code), Some((id, c, at))) if *id == pairing.id && c == code => at.elapsed(),
+                    (Some(code), _) => {
+                        self.code_shown = Some((pairing.id.clone(), code.clone(), Instant::now()));
+                        Duration::ZERO
+                    }
+                    (None, _) => Duration::ZERO,
+                };
+                match &pairing.code {
+                    Some(code) => {
+                        ui.label(RichText::new("Check that both PCs show the same code.").size(12.0).color(p.tx2));
+                        ui.label(RichText::new(code).size(28.0).monospace().color(p.tx));
+                    }
+                    None => {
+                        let me = &self.cfg.device_name;
+                        let text = if pairing.incoming {
+                            format!("Waiting for {}…", pairing.name)
+                        } else {
+                            format!("On {}, click Pair next to {me}. The code shows on both PCs.", pairing.name)
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(p.tx2));
+                    }
+                }
+                let armed = shown_for >= CONFIRM_DELAY;
+                if pairing.code.is_some() && !armed {
+                    ui.ctx().request_repaint_after(CONFIRM_DELAY - shown_for);
+                }
                 ui.horizontal(|ui| {
                     if pairing.confirmed {
                         ui.label(RichText::new(format!("Waiting for {} to confirm…", pairing.name)).size(12.0).color(p.tx2));
-                    } else if primary_button(ui, "Codes match — trust", Vec2::new(0.0, CONTROL_HEIGHT)).clicked() {
-                        self.net.send(Cmd::Confirm(pairing.id.clone(), true));
+                    } else if pairing.code.is_some() {
+                        let clicked = ui
+                            .add_enabled_ui(armed, |ui| primary_button(ui, "Codes match — trust", Vec2::new(0.0, CONTROL_HEIGHT)))
+                            .inner
+                            .clicked();
+                        if clicked {
+                            self.net.send(Cmd::Confirm(pairing.id.clone(), true));
+                        }
                     }
                     if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(76.0, CONTROL_HEIGHT))).clicked() {
                         self.net.send(Cmd::Confirm(pairing.id.clone(), false));
@@ -598,6 +633,7 @@ impl App {
             (true, true) => (p.ok, "Connected".to_string()),
             (true, false) if peer.found => (p.wa, "Paired · reconnecting…".to_string()),
             (true, false) => (p.tx3, "Paired · offline".to_string()),
+            (false, _) if peer.wants_to_pair => (p.ac, "Wants to pair · click Pair to go on".to_string()),
             (false, _) => (p.wa, "Found on the network".to_string()),
         };
         let status = match &peer.addr {
@@ -938,6 +974,7 @@ mod demo {
             found: true,
             shares: false,
             addr: Some(addr.into()),
+            wants_to_pair: false,
         };
         NetView {
             my_id: "7F3A…C21B".into(),
@@ -945,7 +982,8 @@ mod demo {
             pairing: (mode() == "store-pair").then(|| PairingView {
                 id: "Media PC".into(),
                 name: "Media PC".into(),
-                code: "482 913".into(),
+                short_id: "4E1D 92A7 0C3B F658".into(),
+                code: Some("482 913".into()),
                 incoming: true,
                 confirmed: false,
             }),
@@ -1553,15 +1591,23 @@ fn fit(ui: &Ui, s: &str, max_width: f32, max: f32, font: fn(f32) -> FontId) -> (
         }
         size -= 0.5;
     }
-    let mut chars: Vec<char> = s.chars().collect();
-    while chars.len() > 1 {
-        chars.pop();
-        let t = format!("{}…", chars.iter().collect::<String>().trim_end());
-        if width(&t, 11.0) <= max_width {
-            return (t, 11.0);
+    // The longest start of `s` that fits with "…": found by halving, so even a very
+    // long text takes only a few measurements.
+    let chars: Vec<char> = s.chars().take(256).collect();
+    let cut = |n: usize| format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+    let (mut lo, mut hi) = (1usize, chars.len().saturating_sub(1).max(1));
+    if width(&cut(lo), 11.0) > max_width {
+        return (cut(lo), 11.0);
+    }
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width(&cut(mid), 11.0) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
     }
-    (s.to_owned(), 11.0)
+    (cut(lo), 11.0)
 }
 
 // ---- Diagnostics --------------------------------------------------------------------------

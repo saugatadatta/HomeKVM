@@ -162,13 +162,93 @@ pub fn peer_id(conn: &quinn::Connection) -> Option<String> {
     certs.first().map(|c| crate::identity::fingerprint(c.as_ref()))
 }
 
-/// The 6-digit pairing code. Both PCs derive it from their shared TLS session, so a
-/// device sitting in the middle would get a different session, and a different code,
-/// on each side.
-pub fn pairing_code(conn: &quinn::Connection, a: &str, b: &str) -> Option<String> {
+// ---- Pairing code ------------------------------------------------------------------------
+//
+// Both PCs show a 6-digit code made from their TLS session and two random values, one
+// from each PC. The PC that starts commits to its value (sends only its hash) before it
+// sees the other one, and reveals it last. So nobody, not even a device in the middle
+// that runs both TLS sessions itself, can steer the codes: whatever it picks, the two
+// codes match only by a one-in-a-million chance per attempt, and every attempt shows
+// on both screens.
+
+pub type Nonce = [u8; 32];
+
+/// A new random value for pairing.
+pub fn new_nonce() -> Option<Nonce> {
+    use ring::rand::SecureRandom;
+    let mut n = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut n).ok()?;
+    Some(n)
+}
+
+/// What the starting PC sends first: the hash of its random value.
+pub fn commit(nonce: &Nonce) -> Nonce {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, nonce).as_ref());
+    out
+}
+
+/// The code both PCs show. `started` is the value of the PC that started, `answered` the
+/// other PC's.
+pub fn pairing_code(conn: &quinn::Connection, a: &str, b: &str, started: &Nonce, answered: &Nonce) -> Option<String> {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    let mut out = [0u8; 8];
-    conn.export_keying_material(&mut out, b"homekvm pairing code", format!("{lo}{hi}").as_bytes()).ok()?;
-    let n = u64::from_be_bytes(out) % 1_000_000;
-    Some(format!("{:03} {:03}", n / 1000, n % 1000))
+    let mut session = [0u8; 32];
+    conn.export_keying_material(&mut session, b"homekvm pairing code v2", format!("{lo}{hi}").as_bytes()).ok()?;
+    Some(code_from(&session, started, answered))
+}
+
+fn code_from(session: &[u8; 32], started: &Nonce, answered: &Nonce) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"homekvm pairing code v2");
+    ctx.update(session);
+    ctx.update(started);
+    ctx.update(answered);
+    let hash = ctx.finish();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash.as_ref()[..8]);
+    let n = u64::from_be_bytes(first) % 1_000_000;
+    format!("{:03} {:03}", n / 1000, n % 1000)
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 64 hex characters back into 32 bytes.
+pub fn from_hex(s: &str) -> Option<Nonce> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_depend_on_everything() {
+        let (s, a, b) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let code = code_from(&s, &a, &b);
+        assert_eq!(code.len(), 7);
+        assert_eq!(code, code_from(&s, &a, &b));
+        assert_ne!(code, code_from(&[9u8; 32], &a, &b));
+        assert_ne!(code, code_from(&s, &b, &a));
+        assert_ne!(code, code_from(&s, &a, &[4u8; 32]));
+    }
+
+    #[test]
+    fn commit_and_hex() {
+        let n = [7u8; 32];
+        assert_eq!(commit(&n), commit(&n));
+        assert_ne!(commit(&n), commit(&[8u8; 32]));
+        assert_eq!(from_hex(&to_hex(&n)), Some(n));
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex(&"g".repeat(64)), None);
+        assert_ne!(new_nonce(), new_nonce());
+    }
 }

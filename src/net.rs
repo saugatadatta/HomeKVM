@@ -2,8 +2,9 @@
 //!
 //! - Every PC listens for encrypted QUIC connections (UDP, port 47820 if free).
 //! - Every PC announces itself on the local network with mDNS and watches for others.
-//! - Pairing: one PC asks, both show the same 6-digit code (derived from the TLS
-//!   session), and the user confirms on both. Each PC then remembers the other's ID.
+//! - Pairing: the user clicks Pair on both PCs, both show the same 6-digit code (from
+//!   the TLS session and a random value from each PC, see tls.rs), and the user
+//!   confirms on both. Each PC then remembers the other's ID.
 //! - Paired PCs reconnect on their own: the PC with the smaller ID dials.
 //! - Keyboard and mouse sharing: when the cursor reaches an edge with a paired PC
 //!   placed there, this PC becomes the controller and sends its input to that PC
@@ -23,7 +24,7 @@ use crate::input::{self, Local};
 use crate::peers::{self, Paired};
 use crate::proto::{self, Edge, Msg};
 use crate::state::{NetView, PairingView, PeerView, Shared};
-use crate::{tls, win};
+use crate::tls;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::IntoFuture;
@@ -304,6 +305,11 @@ struct Inner {
     pairing: Option<Pairing>,
     /// Waiting for a connection so pairing can start.
     pending_pair: Option<String>,
+    /// PCs whose user clicked Pair for this PC: their first pairing step, waiting for
+    /// this PC's user to click Pair too.
+    invites: HashMap<String, Invite>,
+    /// PCs whose pairing request recently ended without pairing: asked to wait a bit.
+    quiet: HashMap<String, Instant>,
     connecting: HashSet<String>,
     notice: Option<String>,
     /// mDNS full name -> peer ID, to handle "service removed".
@@ -341,6 +347,8 @@ struct Peer {
     link: Option<Link>,
     /// When this PC last dialed it.
     dialed: Option<Instant>,
+    /// Its protocol version (from Hello).
+    version: u32,
 }
 
 struct Link {
@@ -351,12 +359,43 @@ struct Link {
 
 struct Pairing {
     id: String,
-    code: String,
+    step: Step,
+    /// The other PC started.
     incoming: bool,
     local_ok: bool,
     remote_ok: bool,
     started: Instant,
 }
+
+/// Where a pairing is (see tls.rs for why the steps are in this order).
+enum Step {
+    /// This PC sent the hash of its random value; waiting for the other PC's value.
+    Committed { nonce: tls::Nonce },
+    /// This PC answered with its own value; waiting for the other PC to reveal its.
+    Answered { commit: tls::Nonce, nonce: tls::Nonce },
+    /// Both PCs show this code.
+    Code(String),
+}
+
+impl Pairing {
+    fn code(&self) -> Option<&String> {
+        match &self.step {
+            Step::Code(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// Another PC's first pairing step, waiting for this PC's user.
+struct Invite {
+    commit: tls::Nonce,
+    at: Instant,
+}
+
+/// After a pairing request ends without pairing, that PC's next request waits this long.
+const QUIET: Duration = Duration::from_secs(60);
+/// At most this many PCs can be waiting for this PC's user at once.
+const MAX_INVITES: usize = 8;
 
 impl Inner {
     fn online(&self, id: &str) -> bool {
@@ -401,7 +440,7 @@ impl Inner {
     /// Tell every connected PC this PC's name and sharing.
     fn say_hello_to_all(&self) {
         for (id, peer) in self.peers.iter().filter(|(_, p)| p.link.is_some()) {
-            self.send(id, Msg::Hello { name: self.name.clone(), paired: peer.paired, shares: self.shares });
+            self.send(id, Msg::Hello { name: self.name.clone(), paired: peer.paired, shares: self.shares, v: proto::VERSION });
         }
     }
 
@@ -421,9 +460,21 @@ impl Inner {
         }
     }
 
+    /// Stop pairing with `id` (if this PC is): tell it, and show `notice`.
+    fn cancel_pairing(&mut self, id: &str, notice: Option<String>) {
+        if self.pairing.as_ref().is_some_and(|p| p.id == id) {
+            self.send(id, Msg::PairReject);
+            self.pairing = None;
+            self.quiet.insert(id.to_string(), Instant::now());
+            if notice.is_some() {
+                self.notice = notice;
+            }
+        }
+    }
+
     /// Both users confirmed: trust each other from now on.
     fn finish_pairing_if_done(&mut self) {
-        let done = self.pairing.as_ref().is_some_and(|p| p.local_ok && p.remote_ok);
+        let done = self.pairing.as_ref().is_some_and(|p| p.code().is_some() && p.local_ok && p.remote_ok);
         if !done {
             return;
         }
@@ -437,7 +488,7 @@ impl Inner {
         // Tell the other side we trust it now (it reached the same result).
         let name = self.name.clone();
         let shares = self.shares;
-        self.send(&id, Msg::Hello { name, paired: true, shares });
+        self.send(&id, Msg::Hello { name, paired: true, shares, v: proto::VERSION });
     }
 
     /// Forget a PC that's neither trusted, connected nor visible.
@@ -495,12 +546,14 @@ impl Net {
                             .as_ref()
                             .map(|l| l.conn.remote_address().ip().to_string())
                             .or_else(|| p.addrs.first().map(|a| a.ip().to_string())),
+                        wants_to_pair: inner.invites.contains_key(id),
                     })
                     .collect(),
                 pairing: inner.pairing.as_ref().map(|p| PairingView {
                     id: p.id.clone(),
                     name: inner.name_of(&p.id),
-                    code: p.code.clone(),
+                    short_id: identity::grouped(&p.id),
+                    code: p.code().cloned(),
                     incoming: p.incoming,
                     confirmed: p.local_ok,
                 }),
@@ -620,7 +673,7 @@ fn announce(mdns: &ServiceDaemon, net: &Net, port: u16) -> Result<(), String> {
     let instance = format!("homekvm-{}", &net.me[..16]);
     let host = format!("{instance}.local.");
     let name = net.lock().name.clone();
-    let props = [("id", net.me.as_str()), ("name", name.as_str()), ("v", "1")];
+    let props = [("id", net.me.as_str()), ("name", name.as_str()), ("v", "2")];
     let info = ServiceInfo::new(SERVICE, &instance, &host, "", port, &props[..])
         .map_err(|e| e.to_string())?
         .enable_addr_auto();
@@ -727,14 +780,14 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
     match cmd {
         Cmd::Pair(id) => {
             let mut inner = net.lock();
-            if inner.pairing.is_some() || inner.pending_pair.is_some() {
+            if inner.pairing.is_some() || inner.pending_pair.is_some() || inner.peers.get(&id).is_none_or(|p| p.paired) {
                 return;
             }
             inner.notice = None;
-            let conn = inner.peers.get(&id).and_then(|p| p.link.as_ref()).map(|l| l.conn.clone());
-            match conn {
-                Some(conn) => begin_pairing(net, &mut inner, &id, &conn),
-                None => {
+            let linked = inner.peers.get(&id).is_some_and(|p| p.link.is_some());
+            match linked {
+                true => begin_pairing(&mut inner, &id),
+                false => {
                     let addrs = inner.peers.get(&id).map(|p| p.addrs.clone()).unwrap_or_default();
                     inner.pending_pair = Some(id.clone());
                     drop(inner);
@@ -747,15 +800,16 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
             if inner.pairing.as_ref().is_none_or(|p| p.id != id) {
                 return;
             }
-            if ok {
+            // "Codes match" counts only once both PCs show the code.
+            let shown = inner.pairing.as_ref().is_some_and(|p| p.code().is_some());
+            if ok && shown {
                 if let Some(p) = inner.pairing.as_mut() {
                     p.local_ok = true;
                 }
                 inner.send(&id, Msg::PairAccept);
                 inner.finish_pairing_if_done();
-            } else {
-                inner.send(&id, Msg::PairReject);
-                inner.pairing = None;
+            } else if !ok {
+                inner.cancel_pairing(&id, None);
             }
         }
         Cmd::Forget(id) => {
@@ -794,15 +848,117 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
     net.publish();
 }
 
-/// Show the code on this PC and ask the other PC to show it too.
-fn begin_pairing(net: &Net, inner: &mut Inner, id: &str, conn: &quinn::Connection) {
-    let Some(code) = tls::pairing_code(conn, &net.me, id) else {
+/// The user clicked Pair for `id` (now connected): answer its request if it sent one,
+/// or take the first step. Never replaces a pairing in progress.
+fn begin_pairing(inner: &mut Inner, id: &str) {
+    if inner.pairing.is_some() {
+        return;
+    }
+    if inner.peers.get(id).is_some_and(|p| (1..proto::VERSION).contains(&p.version)) {
+        inner.notice = Some(old_version_notice(&inner.name_of(id)));
+        return;
+    }
+    let Some(mine) = tls::new_nonce() else {
         inner.notice = Some("Couldn't start pairing. Try again.".into());
         return;
     };
+    let (step, incoming) = match inner.invites.remove(id) {
+        Some(invite) => {
+            inner.send(id, Msg::PairNonce { nonce: tls::to_hex(&mine) });
+            (Step::Answered { commit: invite.commit, nonce: mine }, true)
+        }
+        None => {
+            inner.send(id, Msg::PairStart { commit: tls::to_hex(&tls::commit(&mine)) });
+            (Step::Committed { nonce: mine }, false)
+        }
+    };
+    inner.quiet.remove(id);
     inner.pairing =
-        Some(Pairing { id: id.to_string(), code, incoming: false, local_ok: false, remote_ok: false, started: Instant::now() });
-    inner.send(id, Msg::PairRequest);
+        Some(Pairing { id: id.to_string(), step, incoming, local_ok: false, remote_ok: false, started: Instant::now() });
+}
+
+fn old_version_notice(name: &str) -> String {
+    format!("{name} runs an older HomeKVM. Update it to 0.11 or later on both PCs, then pair.")
+}
+
+/// Another PC's first pairing step (its user clicked Pair for this PC).
+fn on_pair_start(net: &Net, inner: &mut Inner, id: &str, commit: &str) {
+    let Some(commit) = tls::from_hex(commit) else { return };
+    if inner.peers.get(id).is_some_and(|p| p.paired) {
+        inner.send(id, Msg::PairReject);
+        return;
+    }
+    match inner.pairing.as_ref() {
+        Some(p) if p.id == id => {
+            if matches!(p.step, Step::Committed { .. }) && !p.incoming {
+                // Both users clicked Pair at the same moment: the PC with the larger ID
+                // answers; the other keeps its first step.
+                if net.me.as_str() > id {
+                    let Some(mine) = tls::new_nonce() else { return };
+                    inner.send(id, Msg::PairNonce { nonce: tls::to_hex(&mine) });
+                    if let Some(p) = inner.pairing.as_mut() {
+                        p.step = Step::Answered { commit, nonce: mine };
+                        p.incoming = true;
+                    }
+                }
+            } else {
+                inner.cancel_pairing(id, Some("Pairing failed. Try again.".into()));
+            }
+        }
+        // Busy pairing with another PC.
+        Some(_) => inner.send(id, Msg::PairReject),
+        None => {
+            let quiet = inner.quiet.get(id).is_some_and(|t| t.elapsed() < QUIET);
+            let full = inner.invites.len() >= MAX_INVITES && !inner.invites.contains_key(id);
+            if quiet || full {
+                inner.send(id, Msg::PairReject);
+            } else {
+                // Shown in the list and the tray; nothing more until this PC's user clicks Pair.
+                inner.invites.insert(id.to_string(), Invite { commit, at: Instant::now() });
+            }
+        }
+    }
+}
+
+/// The other PC answered this PC's first step with its random value: reveal ours, and
+/// both PCs show the code.
+fn on_pair_nonce(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &str, nonce: &str) {
+    let mine = match inner.pairing.as_ref() {
+        Some(Pairing { id: pid, step: Step::Committed { nonce }, .. }) if pid == id => *nonce,
+        Some(p) if p.id == id => return inner.cancel_pairing(id, Some("Pairing failed. Try again.".into())),
+        _ => return,
+    };
+    let code = tls::from_hex(nonce).and_then(|theirs| tls::pairing_code(conn, &net.me, id, &mine, &theirs));
+    match code {
+        Some(code) => {
+            inner.send(id, Msg::PairReveal { nonce: tls::to_hex(&mine) });
+            if let Some(p) = inner.pairing.as_mut() {
+                p.step = Step::Code(code);
+            }
+        }
+        None => inner.cancel_pairing(id, Some("Pairing failed. Try again.".into())),
+    }
+}
+
+/// The other PC revealed the value it committed to: check it, and show the code.
+fn on_pair_reveal(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &str, nonce: &str) {
+    let (commit, mine) = match inner.pairing.as_ref() {
+        Some(Pairing { id: pid, step: Step::Answered { commit, nonce }, .. }) if pid == id => (*commit, *nonce),
+        Some(p) if p.id == id => return inner.cancel_pairing(id, Some("Pairing failed. Try again.".into())),
+        _ => return,
+    };
+    let theirs = tls::from_hex(nonce).filter(|n| tls::commit(n) == commit);
+    match theirs.and_then(|theirs| tls::pairing_code(conn, &net.me, id, &theirs, &mine)) {
+        Some(code) => {
+            if let Some(p) = inner.pairing.as_mut() {
+                p.step = Step::Code(code);
+            }
+        }
+        None => {
+            let name = inner.name_of(id);
+            inner.cancel_pairing(id, Some(format!("Pairing with {name} failed: its answer didn't match. Try again.")));
+        }
+    }
 }
 
 fn spawn_connect(net: Arc<Net>, id: String, addrs: Vec<SocketAddr>) {
@@ -914,12 +1070,12 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
         peer.addrs.truncate(8);
         let paired = peer.paired;
         peer.link = Some(Link { conn: conn.clone(), tx: tx.clone(), since: Instant::now() });
-        let _ = tx.try_send(Msg::Hello { name: my_name, paired, shares: my_shares });
+        let _ = tx.try_send(Msg::Hello { name: my_name, paired, shares: my_shares, v: proto::VERSION });
         dlog!("link up with {} ({})", identity::short(&id), if dialed { "dialed" } else { "incoming" });
 
         if inner.pending_pair.as_deref() == Some(id.as_str()) {
             inner.pending_pair = None;
-            begin_pairing(&net, &mut inner, &id, &conn);
+            begin_pairing(&mut inner, &id);
         }
     }
     drop(starting);
@@ -1009,6 +1165,7 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
                 inner.pairing = None;
                 inner.notice = Some(format!("Lost the connection to {} while pairing. Try again.", inner.name_of(&id)));
             }
+            inner.invites.remove(&id);
         }
         inner.prune(&id);
     }
@@ -1022,22 +1179,29 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
         Some(other) => other,
         None => return,
     };
-    let mut open_window = false;
     let mut changed = true;
     {
         let mut inner = net.lock();
         let pairing_with_it = inner.pairing.as_ref().is_some_and(|p| p.id == id);
+        let code_shown = pairing_with_it && inner.pairing.as_ref().is_some_and(|p| p.code().is_some());
+        let invited = inner.invites.contains_key(id);
         let Some(peer) = inner.peers.get_mut(id) else { return };
         match msg {
-            Msg::Hello { name, paired, shares } => {
+            Msg::Hello { name, paired, shares, v } => {
                 let name = peers::clean_name(&name);
                 let renamed = !name.is_empty() && peer.name != name;
-                changed = renamed || peer.shares != shares || peer.paired != paired;
+                changed = renamed || peer.shares != shares || peer.paired != paired || peer.version != v;
                 peer.shares = shares;
+                peer.version = v;
                 if renamed {
                     peer.name = name;
                 }
                 let we_trust = peer.paired;
+                if pairing_with_it && v < proto::VERSION {
+                    let notice = old_version_notice(&inner.name_of(id));
+                    inner.cancel_pairing(id, Some(notice));
+                    return net.publish();
+                }
                 if we_trust && !paired {
                     // The other PC forgot us; trust has to be mutual.
                     peer.paired = false;
@@ -1051,23 +1215,16 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     inner.save_paired();
                 }
             }
+            // An older version asking to pair: it can't do the new steps.
             Msg::PairRequest => {
-                if inner.pairing.is_some() {
-                    inner.send(id, Msg::PairReject);
-                } else if let Some(code) = tls::pairing_code(conn, &net.me, id) {
-                    inner.pairing = Some(Pairing {
-                        id: id.to_string(),
-                        code,
-                        incoming: true,
-                        local_ok: false,
-                        remote_ok: false,
-                        started: Instant::now(),
-                    });
-                    inner.notice = None;
-                    open_window = true;
-                }
+                inner.send(id, Msg::PairReject);
+                changed = false;
             }
-            Msg::PairAccept if pairing_with_it => {
+            Msg::PairStart { commit } => on_pair_start(net, &mut inner, id, &commit),
+            Msg::PairNonce { nonce } => on_pair_nonce(net, &mut inner, conn, id, &nonce),
+            Msg::PairReveal { nonce } => on_pair_reveal(net, &mut inner, conn, id, &nonce),
+            // Counts only once this PC shows the code too (the steps arrive in order).
+            Msg::PairAccept if code_shown => {
                 if let Some(p) = inner.pairing.as_mut() {
                     p.remote_ok = true;
                 }
@@ -1075,7 +1232,12 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
             }
             Msg::PairReject if pairing_with_it => {
                 inner.pairing = None;
+                inner.quiet.insert(id.to_string(), Instant::now());
                 inner.notice = Some(format!("{} cancelled pairing.", inner.name_of(id)));
+            }
+            // It withdrew its request before this PC's user answered.
+            Msg::PairReject if invited => {
+                inner.invites.remove(id);
             }
             Msg::Unpair if peer.paired => {
                 peer.paired = false;
@@ -1086,9 +1248,6 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
             // (from a PC that isn't paired, or out of turn) changes nothing.
             _ => changed = false,
         }
-    }
-    if open_window {
-        win::show_main_window();
     }
     if changed {
         net.publish();
@@ -1269,17 +1428,27 @@ fn maintain(net: &Arc<Net>, mdns: &ServiceDaemon, port: u16) {
 
         if let Some(p) = inner.pairing.as_ref().filter(|p| p.started.elapsed() > PAIRING_TIMEOUT) {
             let id = p.id.clone();
-            inner.send(&id, Msg::PairReject);
-            inner.pairing = None;
-            inner.notice = Some("Pairing timed out. Try again.".into());
+            inner.cancel_pairing(&id, Some("Pairing timed out. Try again.".into()));
             changed = true;
         }
+        // Requests this PC's user didn't answer in time.
+        let expired: Vec<String> =
+            inner.invites.iter().filter(|(_, i)| i.at.elapsed() > PAIRING_TIMEOUT).map(|(id, _)| id.clone()).collect();
+        for id in expired {
+            inner.invites.remove(&id);
+            inner.send(&id, Msg::PairReject);
+            inner.quiet.insert(id, Instant::now());
+            changed = true;
+        }
+        inner.quiet.retain(|_, t| t.elapsed() < QUIET);
 
         let pairing_with = inner.pairing.as_ref().map(|p| p.id.clone());
+        let invited: HashSet<String> = inner.invites.keys().cloned().collect();
         for (id, peer) in inner.peers.iter_mut() {
             match &peer.link {
                 Some(link) => {
-                    let idle = !peer.paired && pairing_with.as_deref() != Some(id.as_str()) && link.since.elapsed() > UNPAIRED_IDLE;
+                    let busy = pairing_with.as_deref() == Some(id.as_str()) || invited.contains(id);
+                    let idle = !peer.paired && !busy && link.since.elapsed() > UNPAIRED_IDLE;
                     if idle {
                         link.conn.close(0u32.into(), b"idle");
                     }
