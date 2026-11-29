@@ -101,7 +101,7 @@ pub fn scan() -> Attached {
 
 /// (is_keyboard, device path) for every keyboard and mouse Windows knows about.
 fn raw_devices() -> Vec<(bool, String)> {
-    let item = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    let item = size_of::<RAWINPUTDEVICELIST>() as u32;
     let mut count = 0u32;
     unsafe {
         if GetRawInputDeviceList(std::ptr::null_mut(), &mut count, item) != 0 || count == 0 {

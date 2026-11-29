@@ -873,12 +873,10 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     inner.notice = Some(format!("{} cancelled pairing.", inner.name_of(id)));
                 }
             }
-            Msg::Unpair => {
-                if peer.paired {
-                    peer.paired = false;
-                    inner.notice = Some(format!("{} removed this PC. Pair again to reconnect.", inner.name_of(id)));
-                    inner.save_paired();
-                }
+            Msg::Unpair if peer.paired => {
+                peer.paired = false;
+                inner.notice = Some(format!("{} removed this PC. Pair again to reconnect.", inner.name_of(id)));
+                inner.save_paired();
             }
             // Keyboard and mouse messages were handled in on_input_message.
             _ => {}

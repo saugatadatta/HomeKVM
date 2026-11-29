@@ -1490,7 +1490,7 @@ fn footer(ui: &mut Ui, my_id: &str) {
             job.append(my_id, 0.0, TextFormat { font_id: FontId::monospace(11.5), color: p.tx2, ..Default::default() });
             ui.label(job);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| about_badge(ui));
+        ui.with_layout(Layout::right_to_left(Align::Center), about_badge);
     });
 }
 

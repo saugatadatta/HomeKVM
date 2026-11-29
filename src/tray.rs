@@ -324,7 +324,7 @@ unsafe fn show_menu(owner: HWND, shared: &Shared) -> u32 {
     // Paint the menu's own padding in our background color too.
     let brush = CreateSolidBrush(colorref(theme.bg));
     let mut info: MENUINFO = std::mem::zeroed();
-    info.cbSize = std::mem::size_of::<MENUINFO>() as u32;
+    info.cbSize = size_of::<MENUINFO>() as u32;
     info.fMask = MIM_BACKGROUND;
     info.hbrBack = brush;
     SetMenuInfo(menu, &info);
@@ -476,7 +476,7 @@ struct Image {
 impl Image {
     fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
         let mut px = vec![0u8; w * h * 4];
-        for p in px.chunks_exact_mut(4) {
+        for p in px.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[bg[2], bg[1], bg[0], 255]);
         }
         Self { w, h, px }
@@ -528,7 +528,7 @@ impl Image {
     unsafe fn blit(&self, hdc: HDC, x: i32, y: i32) {
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: self.w as i32,
             biHeight: -(self.h as i32), // top-down
             biPlanes: 1,

@@ -271,7 +271,7 @@ fn centered(hwnd: isize) -> Option<Place> {
         GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
         let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        info.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return None;
         }
@@ -345,7 +345,7 @@ fn set_cloak(hwnd: isize, on: bool) {
             hwnd as HWND,
             DWMWA_CLOAK as _,
             (&value as *const BOOL).cast(),
-            std::mem::size_of::<BOOL>() as u32,
+            size_of::<BOOL>() as u32,
         );
     }
 }

@@ -247,13 +247,13 @@ pub fn apply(mut clip: Clip, from: String) {
         _ => false,
     };
     if ours_is_newer {
-        dlog!("ignored files from {}: this PC's copy is newer", short(&from));
+        dlog!("ignored files from {}: this PC's copy is newer", crate::identity::short(&from));
         return;
     }
     if clip.is_empty() || LAST.swap(clip.fingerprint(), SeqCst) == clip.fingerprint() {
         return;
     }
-    dlog!("applying copy from {}: {}", short(&from), describe(&clip));
+    dlog!("applying copy from {}: {}", crate::identity::short(&from), describe(&clip));
     crate::activity::clip_got(&clip);
     APPLIED_AT.store(unsafe { GetClipboardSequenceNumber() }, SeqCst);
     // Another PC's copy is now the latest: files copied here can no longer be pasted.
@@ -393,10 +393,6 @@ unsafe fn on_local_copy(hwnd: HWND) {
     }
 }
 
-fn short(id: &str) -> String {
-    crate::identity::short(id)
-}
-
 fn describe(clip: &Clip) -> String {
     let mut parts = Vec::new();
     if let Some(t) = &clip.text {
@@ -438,7 +434,7 @@ unsafe fn open(hwnd: HWND) -> bool {
 
 unsafe fn read_text() -> Option<String> {
     let bytes = read_bytes(CF_UNICODETEXT, MAX_TEXT)?;
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     let text = String::from_utf16_lossy(&units[..end]);
     (!text.is_empty()).then_some(text)

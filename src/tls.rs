@@ -16,7 +16,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const ALPN: &[u8] = b"homekvm/1";
+const ALPN: &[u8] = b"homekvm/1";
 
 #[derive(Debug)]
 struct PeerCert(Arc<CryptoProvider>);

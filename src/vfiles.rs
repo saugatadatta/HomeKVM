@@ -247,16 +247,18 @@ fn descriptors(list: &FileList) -> Vec<u8> {
     }
     let mut out = (list.entries.len() as u32).to_le_bytes().to_vec();
     for entry in &list.entries {
-        let mut fd = FILEDESCRIPTORW::default();
-        fd.dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI;
-        fd.dwFileAttributes = if entry.dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
-        fd.nFileSizeHigh = (entry.size >> 32) as u32;
-        fd.nFileSizeLow = entry.size as u32;
+        let mut fd = FILEDESCRIPTORW {
+            dwFlags: FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI,
+            dwFileAttributes: if entry.dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
+            nFileSizeHigh: (entry.size >> 32) as u32,
+            nFileSizeLow: entry.size as u32,
+            ..Default::default()
+        };
         for (i, u) in entry.path.encode_utf16().take(259).enumerate() {
             fd.cFileName[i] = u;
         }
         let bytes = unsafe {
-            std::slice::from_raw_parts(&fd as *const FILEDESCRIPTORW as *const u8, std::mem::size_of::<FILEDESCRIPTORW>())
+            std::slice::from_raw_parts(&fd as *const FILEDESCRIPTORW as *const u8, size_of::<FILEDESCRIPTORW>())
         };
         out.extend_from_slice(bytes);
     }
@@ -270,7 +272,7 @@ impl IDataObject_Impl for FilesData_Impl {
             return Err(DV_E_FORMATETC.into());
         }
         if f.cfFormat == self.cf_effect {
-            return hglobal(&(DROPEFFECT_COPY.0 as u32).to_le_bytes());
+            return hglobal(&DROPEFFECT_COPY.0.to_le_bytes());
         }
         if f.cfFormat == self.cf_marker {
             return hglobal(&[1]);

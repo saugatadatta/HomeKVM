@@ -228,8 +228,8 @@ fn check_and_download(set: &Set, staged: Option<&str>) -> Result<Found, String> 
     let expected = String::from_utf8_lossy(&https_get(&sum_url, 1024, None)?).trim().to_lowercase();
     let mut shown = 0u8;
     let mut progress = |done: usize, total: usize| {
-        if total > 0 {
-            let percent = (done * 100 / total).min(100) as u8;
+        if let Some(percent) = done.saturating_mul(100).checked_div(total) {
+            let percent = percent.min(100) as u8;
             if percent != shown {
                 shown = percent;
                 set(UpdateState::Downloading { version: version.clone(), percent });
@@ -315,10 +315,10 @@ fn signature_valid(path: &Path) -> bool {
     let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let mut file: WINTRUST_FILE_INFO = std::mem::zeroed();
-        file.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+        file.cbStruct = size_of::<WINTRUST_FILE_INFO>() as u32;
         file.pcwszFilePath = wide.as_ptr();
         let mut data: WINTRUST_DATA = std::mem::zeroed();
-        data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+        data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
         data.dwUIChoice = WTD_UI_NONE;
         data.fdwRevocationChecks = WTD_REVOKE_NONE;
         data.dwUnionChoice = WTD_CHOICE_FILE;

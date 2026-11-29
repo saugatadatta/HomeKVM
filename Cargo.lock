@@ -1226,8 +1226,6 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
 dependencies = [
- "futures-core",
- "futures-sink",
  "spin",
 ]
 
@@ -2244,7 +2242,6 @@ dependencies = [
  "fastrand",
  "flume",
  "if-addrs",
- "log",
  "mio",
  "socket2 0.5.10",
 ]
@@ -3332,7 +3329,6 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
- "log",
  "once_cell",
  "ring",
  "rustls-pki-types",

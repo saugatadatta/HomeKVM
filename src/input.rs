@@ -58,11 +58,11 @@ pub mod diag {
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
     /// Hook status: 0 off, 1 on, negative = the Windows error code when installing failed.
-    pub static KEYBOARD_HOOK: AtomicI64 = AtomicI64::new(0);
-    pub static MOUSE_HOOK: AtomicI64 = AtomicI64::new(0);
+    pub(super) static KEYBOARD_HOOK: AtomicI64 = AtomicI64::new(0);
+    pub(super) static MOUSE_HOOK: AtomicI64 = AtomicI64::new(0);
     /// When control last moved to another PC, the window in front here ran as
     /// administrator, so Windows kept its keys from HomeKVM.
-    pub static KEYS_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(super) static KEYS_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static CAPTURED: AtomicU64 = AtomicU64::new(0);
     static SENT: AtomicU64 = AtomicU64::new(0);
     static RECEIVED: AtomicU64 = AtomicU64::new(0);
@@ -440,7 +440,7 @@ mod real {
             token,
             TokenElevation,
             (&mut info as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut len,
         );
         CloseHandle(token);
@@ -777,7 +777,7 @@ mod real {
             },
         };
         unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            SendInput(1, &input, size_of::<INPUT>() as i32);
         }
     }
 
@@ -804,7 +804,7 @@ mod real {
                 },
             },
         };
-        let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         let error = if sent == 1 { 0 } else { unsafe { GetLastError() } };
         super::diag::key_typed(sent == 1, error);
     }
