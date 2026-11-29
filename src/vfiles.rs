@@ -147,7 +147,7 @@ impl FilesData {
             if entry.dir {
                 std::fs::create_dir_all(&target).map_err(|_| Error::from(E_FAIL))?;
             } else {
-                download(&self.from, self.list.offer, index, &target).map_err(|e| {
+                download(&self.from, self.list.offer, index, entry.size, &target).map_err(|e| {
                     if cfg!(debug_assertions) {
                         eprintln!("[paste] {}: {e}", entry.path);
                     }
@@ -180,13 +180,13 @@ fn inside(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 /// Fetch one file from the PC that copied it into `target`.
-fn download(from: &str, offer: u64, index: usize, target: &Path) -> std::result::Result<(), String> {
+fn download(from: &str, offer: u64, index: usize, size: u64, target: &Path) -> std::result::Result<(), String> {
     use std::io::Write;
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let mut file = std::fs::File::create(target).map_err(|e| e.to_string())?;
-    let mut rx = net::fetch(from, offer, index);
+    let mut rx = net::fetch(from, offer, index, size);
     let (mut expected, mut written) = (None, 0u64);
     loop {
         match rx.blocking_recv() {
@@ -380,7 +380,7 @@ impl ISequentialStream_Impl for NetStream_Impl {
                 return STG_E_INVALIDFUNCTION;
             }
             st.started = true;
-            st.rx = Some(net::fetch(&self.from, self.offer, self.index));
+            st.rx = Some(net::fetch(&self.from, self.offer, self.index, self.size));
         }
         let out = unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, cb as usize) };
         let mut filled = 0;

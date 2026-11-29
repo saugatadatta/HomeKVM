@@ -26,7 +26,9 @@ use crate::state::{NetView, PairingView, PeerView, Shared};
 use crate::{tls, win};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::IntoFuture;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -46,6 +48,52 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Unpaired connections are only for pairing; close them if nothing happens.
 const UNPAIRED_IDLE: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Limits on what PCs that aren't paired (anyone on the network) can make this PC do.
+/// Connections from unpaired PCs at once, in total and from one address.
+const MAX_UNPAIRED_LINKS: usize = 8;
+const MAX_UNPAIRED_PER_IP: usize = 2;
+/// Handshakes in progress; above `RETRY_AFTER`, unverified addresses must prove themselves first.
+const MAX_HANDSHAKES: usize = 16;
+const RETRY_AFTER: usize = 4;
+/// Connections between the handshake and the link being set up.
+const MAX_STARTING: usize = 16;
+/// Messages an unpaired PC may send on one link (pairing needs a handful).
+const UNPAIRED_MESSAGES: u32 = 64;
+/// PCs seen on the network but not paired that are kept in the list.
+const MAX_UNPAIRED_FOUND: usize = 64;
+/// A paired PC that isn't seen on the network is still dialed now and then.
+const DIAL_UNSEEN_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a file request or a piece of a file may take to arrive.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DATA_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one clipboard copy may take to arrive in full.
+const CLIP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Messages waiting to go out on one link; a PC that stops reading is disconnected.
+const SEND_QUEUE: usize = 4096;
+
+static HANDSHAKES: AtomicUsize = AtomicUsize::new(0);
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one use of a limited slot until dropped.
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Slot> {
+        if counter.fetch_add(1, SeqCst) >= max {
+            counter.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(Slot(counter))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
 
 /// Requests from the window.
 pub enum Cmd {
@@ -70,9 +118,10 @@ pub enum FetchMsg {
 /// The running network side, for fetches started from the clipboard thread.
 static RUNNING: std::sync::OnceLock<(Arc<Net>, tokio::runtime::Handle)> = std::sync::OnceLock::new();
 
-/// Fetch file `index` of copy `offer` from the paired PC `from`. Read the pieces with
+/// Fetch file `index` of copy `offer` from the paired PC `from`. `size` is the size in
+/// the copy's list: a file of any other size is refused. Read the pieces with
 /// `blocking_recv` (from a normal thread).
-pub fn fetch(from: &str, offer: u64, index: usize) -> tokio::sync::mpsc::Receiver<FetchMsg> {
+pub fn fetch(from: &str, offer: u64, index: usize, size: u64) -> tokio::sync::mpsc::Receiver<FetchMsg> {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let Some((net, handle)) = RUNNING.get() else {
         let _ = tx.try_send(FetchMsg::Failed("not running".into()));
@@ -81,7 +130,7 @@ pub fn fetch(from: &str, offer: u64, index: usize) -> tokio::sync::mpsc::Receive
     let conn = net.lock().peers.get(from).filter(|p| p.paired).and_then(|p| p.link.as_ref()).map(|l| l.conn.clone());
     match conn {
         Some(conn) => {
-            handle.spawn(fetch_file(conn, offer, index as u32, tx));
+            handle.spawn(fetch_file(conn, offer, index as u32, size, tx));
         }
         None => {
             let _ = tx.try_send(FetchMsg::Failed("that PC isn't connected".into()));
@@ -90,23 +139,34 @@ pub fn fetch(from: &str, offer: u64, index: usize) -> tokio::sync::mpsc::Receive
     rx
 }
 
-async fn fetch_file(conn: quinn::Connection, offer: u64, index: u32, tx: tokio::sync::mpsc::Sender<FetchMsg>) {
+/// Waits for `fut`, but gives up after `limit` (a PC that stops sending).
+async fn within<T>(limit: Duration, fut: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::time::timeout(limit, fut).await.map_err(|_| "the other PC stopped answering".to_string())?
+}
+
+async fn fetch_file(conn: quinn::Connection, offer: u64, index: u32, listed: u64, tx: tokio::sync::mpsc::Sender<FetchMsg>) {
     let result: Result<u64, String> = async {
-        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-        proto::write_fetch(&mut send, &proto::FetchRequest { offer, index }).await?;
+        let (mut send, mut recv) = within(REQUEST_TIMEOUT, async { conn.open_bi().await.map_err(|e| e.to_string()) }).await?;
+        within(REQUEST_TIMEOUT, proto::write_fetch(&mut send, &proto::FetchRequest { offer, index })).await?;
         let _ = send.finish();
         let mut size = [0u8; 8];
-        recv.read_exact(&mut size).await.map_err(|e| e.to_string())?;
+        within(DATA_TIMEOUT, async { recv.read_exact(&mut size).await.map_err(|e| e.to_string()) }).await?;
         let size = u64::from_be_bytes(size);
         if size == proto::NOT_OFFERED {
             return Err("those files are no longer on the clipboard".into());
+        }
+        // Never more (or less) than the list said: that's what was checked and allowed.
+        if size != listed {
+            return Err("the file changed after it was copied".into());
         }
         tx.send(FetchMsg::Size(size)).await.map_err(|e| e.to_string())?;
         let mut left = size;
         let mut buf = vec![0u8; 256 * 1024];
         while left > 0 {
             let want = buf.len().min(left as usize);
-            let n = recv.read(&mut buf[..want]).await.map_err(|e| e.to_string())?.ok_or("file ended early")?;
+            let n = within(DATA_TIMEOUT, async { recv.read(&mut buf[..want]).await.map_err(|e| e.to_string()) })
+                .await?
+                .ok_or("file ended early")?;
             tx.send(FetchMsg::Data(buf[..n].to_vec())).await.map_err(|e| e.to_string())?;
             left -= n as u64;
         }
@@ -129,7 +189,12 @@ async fn fetch_file(conn: quinn::Connection, offer: u64, index: u32, tx: tokio::
 /// Another PC is pasting files copied here: stream the requested file from disk.
 async fn serve_file(net: Arc<Net>, id: String, mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
     use tokio::io::AsyncReadExt;
-    let Ok(req) = proto::read_fetch(&mut recv).await else { return };
+    if !net.lock().peers.get(&id).is_some_and(|p| p.paired) {
+        let _ = recv.stop(0u32.into());
+        let _ = send.reset(0u32.into());
+        return;
+    }
+    let Ok(req) = within(REQUEST_TIMEOUT, proto::read_fetch(&mut recv)).await else { return };
     let trusted = net.lock().peers.get(&id).is_some_and(|p| p.paired);
     let path = if trusted { clipboard::offered_file(req.offer, req.index as usize) } else { None };
     let file = match path {
@@ -222,7 +287,12 @@ struct Net {
     shared: Arc<Shared>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     inner: Mutex<Inner>,
+    /// The window and tray are told about changes at most every `PUBLISH_EVERY`.
+    published: Mutex<Option<Instant>>,
+    publish_pending: AtomicBool,
 }
+
+const PUBLISH_EVERY: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct Inner {
@@ -269,11 +339,13 @@ struct Peer {
     found: bool,
     addrs: Vec<SocketAddr>,
     link: Option<Link>,
+    /// When this PC last dialed it.
+    dialed: Option<Instant>,
 }
 
 struct Link {
     conn: quinn::Connection,
-    tx: UnboundedSender<Msg>,
+    tx: tokio::sync::mpsc::Sender<Msg>,
     since: Instant,
 }
 
@@ -309,7 +381,27 @@ impl Inner {
 
     fn send(&self, id: &str, msg: Msg) {
         if let Some(link) = self.peers.get(id).and_then(|p| p.link.as_ref()) {
-            let _ = link.tx.send(msg);
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = link.tx.try_send(msg) {
+                // That PC has stopped reading: don't pile up messages for it.
+                link.conn.close(0u32.into(), b"not reading");
+            }
+        }
+    }
+
+    /// The addresses of connected PCs that aren't paired, for the limits.
+    fn unpaired_links(&self) -> Vec<IpAddr> {
+        self.peers
+            .values()
+            .filter(|p| !p.paired)
+            .filter_map(|p| p.link.as_ref())
+            .map(|l| l.conn.remote_address().ip())
+            .collect()
+    }
+
+    /// Tell every connected PC this PC's name and sharing.
+    fn say_hello_to_all(&self) {
+        for (id, peer) in self.peers.iter().filter(|(_, p)| p.link.is_some()) {
+            self.send(id, Msg::Hello { name: self.name.clone(), paired: peer.paired, shares: self.shares });
         }
     }
 
@@ -361,8 +453,29 @@ impl Net {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Copy the current state into the shared view and let the window and tray know.
+    /// Let the window and tray know the state changed: right away, or within
+    /// `PUBLISH_EVERY` when changes come quickly (so a flood of messages can't keep them busy).
     fn publish(&self) {
+        let mut last = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < PUBLISH_EVERY) {
+            self.publish_pending.store(true, SeqCst);
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        self.publish_pending.store(false, SeqCst);
+        self.publish_now();
+    }
+
+    /// A change that waited in `publish`.
+    fn publish_if_pending(&self) {
+        if self.publish_pending.load(SeqCst) {
+            self.publish();
+        }
+    }
+
+    /// Copy the current state into the shared view and let the window and tray know.
+    fn publish_now(&self) {
         let view = {
             let inner = self.lock();
             NetView {
@@ -433,7 +546,15 @@ async fn run(
     for p in peers::load() {
         inner.peers.insert(p.id, Peer { name: p.name, paired: true, ..Default::default() });
     }
-    let net = Arc::new(Net { me: me.id.clone(), endpoint, shared, on_change, inner: Mutex::new(inner) });
+    let net = Arc::new(Net {
+        me: me.id.clone(),
+        endpoint,
+        shared,
+        on_change,
+        inner: Mutex::new(inner),
+        published: Mutex::new(None),
+        publish_pending: AtomicBool::new(false),
+    });
     let _ = RUNNING.set((net.clone(), tokio::runtime::Handle::current()));
     net.publish();
 
@@ -458,9 +579,22 @@ async fn run(
         let net = net.clone();
         tokio::spawn(async move {
             while let Some(incoming) = net.endpoint.accept().await {
+                // Many handshakes at once: ask unverified addresses to prove they're real
+                // (a spoofed address never answers), and turn the rest away when full.
+                let busy = HANDSHAKES.load(SeqCst);
+                if !incoming.remote_address_validated() && busy >= RETRY_AFTER && incoming.may_retry() {
+                    let _ = incoming.retry();
+                    continue;
+                }
+                let Some(slot) = Slot::take(&HANDSHAKES, MAX_HANDSHAKES) else {
+                    incoming.refuse();
+                    continue;
+                };
                 let net = net.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
+                    let result = tokio::time::timeout(2 * CONNECT_TIMEOUT, incoming.into_future()).await;
+                    drop(slot);
+                    if let Ok(Ok(conn)) = result {
                         run_link(net, conn, false).await;
                     }
                 });
@@ -469,6 +603,7 @@ async fn run(
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(3));
+    let mut flush = tokio::time::interval(PUBLISH_EVERY * 2);
     loop {
         tokio::select! {
             Some(event) = local.recv() => on_local(&net, event),
@@ -476,6 +611,7 @@ async fn run(
             Some(cmd) = cmds.recv() => on_command(&net, cmd),
             Some(event) = found_rx.recv() => on_discovery(&net, event),
             _ = tick.tick() => maintain(&net, &mdns, port),
+            _ = flush.tick() => net.publish_if_pending(),
         }
     }
 }
@@ -493,12 +629,15 @@ fn announce(mdns: &ServiceDaemon, net: &Net, port: u16) -> Result<(), String> {
 
 fn on_discovery(net: &Arc<Net>, event: ServiceEvent) {
     match event {
+        // mDNS isn't authenticated: anyone on the network can announce anything. So it
+        // only ever adds addresses to try, names unpaired PCs, and is capped; a paired PC's
+        // name comes from its own encrypted link.
         ServiceEvent::ServiceResolved(info) => {
             let Some(id) = info.get_property_val_str("id").map(str::to_string) else { return };
-            if id == net.me || id.len() != 64 {
+            if id == net.me || !identity::is_id(&id) {
                 return;
             }
-            let name = info.get_property_val_str("name").unwrap_or("").to_string();
+            let name = peers::clean_name(info.get_property_val_str("name").unwrap_or(""));
             let port = info.get_port();
             let mut addrs: Vec<SocketAddr> = info
                 .get_addresses()
@@ -507,16 +646,40 @@ fn on_discovery(net: &Arc<Net>, event: ServiceEvent) {
                 .map(|ip| SocketAddr::new(*ip, port))
                 .collect();
             addrs.sort_by_key(preference);
+            addrs.truncate(4);
+            if addrs.is_empty() {
+                return;
+            }
             {
                 let mut inner = net.lock();
-                inner.mdns_names.insert(info.get_fullname().to_string(), id.clone());
+                let unpaired_seen = inner.peers.values().filter(|p| !p.paired && p.found).count();
+                if !inner.peers.contains_key(&id) && unpaired_seen >= MAX_UNPAIRED_FOUND {
+                    return;
+                }
+                let fullname = info.get_fullname().to_string();
+                if !inner.mdns_names.contains_key(&fullname) && inner.mdns_names.len() >= 4 * MAX_UNPAIRED_FOUND {
+                    return;
+                }
+                inner.mdns_names.insert(fullname, id.clone());
                 let peer = inner.peers.entry(id.clone()).or_default();
                 peer.found = true;
-                peer.addrs = addrs;
-                dlog!("found {} at {:?}", identity::short(&id), peer.addrs);
-                if !name.is_empty() {
-                    peer.name = name;
+                if peer.paired {
+                    // Keep the addresses that worked before, so a false announcement can't
+                    // stop this PC from reconnecting.
+                    let old = std::mem::take(&mut peer.addrs);
+                    peer.addrs = addrs;
+                    for a in old {
+                        if !peer.addrs.contains(&a) && peer.addrs.len() < 8 {
+                            peer.addrs.push(a);
+                        }
+                    }
+                } else {
+                    peer.addrs = addrs;
+                    if !name.is_empty() {
+                        peer.name = name;
+                    }
                 }
+                dlog!("found {} at {:?}", identity::short(&id), peer.addrs);
             }
             net.publish();
         }
@@ -536,10 +699,12 @@ fn on_discovery(net: &Arc<Net>, event: ServiceEvent) {
     }
 }
 
-/// Addresses worth dialing. The socket is IPv4, so IPv4 only, and no loopback.
+/// Addresses worth dialing: home and office network ranges only (the socket is IPv4).
+/// mDNS never crosses the internet, so anything else is a false announcement.
 fn usable(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
+        // 10/8, 172.16/12, 192.168/16, and 100.64/10 (carrier-grade NAT, some VPNs).
+        IpAddr::V4(v4) => v4.is_private() || matches!(v4.octets(), [100, b, ..] if (64..128).contains(&b)),
         IpAddr::V6(_) => false,
     }
 }
@@ -621,12 +786,7 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
             let mut inner = net.lock();
             if inner.shares != shares {
                 inner.shares = shares;
-                let name = inner.name.clone();
-                let ids: Vec<(String, bool)> =
-                    inner.peers.iter().filter(|(_, p)| p.link.is_some()).map(|(id, p)| (id.clone(), p.paired)).collect();
-                for (id, paired) in ids {
-                    inner.send(&id, Msg::Hello { name: name.clone(), paired, shares });
-                }
+                inner.say_hello_to_all();
             }
         }
         Cmd::ClearNotice => net.lock().notice = None,
@@ -691,19 +851,36 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
         conn.close(0u32.into(), b"self");
         return;
     }
+    // Limits for PCs that aren't paired: a few links at once, and few from one address.
+    let Some(starting) = Slot::take(&STARTING, MAX_STARTING) else {
+        conn.close(0u32.into(), b"busy");
+        return;
+    };
+    {
+        let inner = net.lock();
+        if !inner.peers.get(&id).is_some_and(|p| p.paired) {
+            let unpaired = inner.unpaired_links();
+            let ip = conn.remote_address().ip();
+            if unpaired.len() >= MAX_UNPAIRED_LINKS || unpaired.iter().filter(|a| **a == ip).count() >= MAX_UNPAIRED_PER_IP {
+                drop(inner);
+                conn.close(0u32.into(), b"busy");
+                return;
+            }
+        }
+    }
 
     // The dialing side opens the control stream (it appears once Hello is written).
     let streams = if dialed {
         tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi()).await
     } else {
-        tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await
+        tokio::time::timeout(CONNECT_TIMEOUT, conn.accept_bi()).await
     };
     let Ok(Ok((mut send, mut recv))) = streams else {
         conn.close(0u32.into(), b"no stream");
         return;
     };
 
-    let (tx, mut rx) = unbounded_channel::<Msg>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(SEND_QUEUE);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if proto::write(&mut send, &msg).await.is_err() {
@@ -730,12 +907,14 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
             }
             old.close(0u32.into(), b"duplicate");
         }
-        if peer.addrs.is_empty() {
-            peer.addrs = vec![conn.remote_address()];
-        }
+        // The address that just worked is tried first next time.
+        let at = conn.remote_address();
+        peer.addrs.retain(|a| *a != at);
+        peer.addrs.insert(0, at);
+        peer.addrs.truncate(8);
         let paired = peer.paired;
         peer.link = Some(Link { conn: conn.clone(), tx: tx.clone(), since: Instant::now() });
-        let _ = tx.send(Msg::Hello { name: my_name, paired, shares: my_shares });
+        let _ = tx.try_send(Msg::Hello { name: my_name, paired, shares: my_shares });
         dlog!("link up with {} ({})", identity::short(&id), if dialed { "dialed" } else { "incoming" });
 
         if inner.pending_pair.as_deref() == Some(id.as_str()) {
@@ -743,17 +922,23 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
             begin_pairing(&net, &mut inner, &id, &conn);
         }
     }
+    drop(starting);
     net.publish();
 
-    // Clipboard copies from this PC arrive on their own streams.
+    let paired = |net: &Net, id: &str| net.lock().peers.get(id).is_some_and(|p| p.paired);
+
+    // Clipboard copies from that PC arrive on their own streams (paired PCs only).
     let clip_reader = {
         let (net, conn, id) = (net.clone(), conn.clone(), id.clone());
         tokio::spawn(async move {
             while let Ok(mut stream) = conn.accept_uni().await {
-                let result = proto::read_clip(&mut stream).await;
-                let trusted = net.lock().peers.get(&id).is_some_and(|p| p.paired);
+                if !paired(&net, &id) {
+                    let _ = stream.stop(0u32.into());
+                    continue;
+                }
+                let result = within(CLIP_TIMEOUT, proto::read_clip(&mut stream)).await;
                 match result {
-                    Ok(clip) if trusted => {
+                    Ok(clip) if paired(&net, &id) => {
                         dlog!(
                             "clipboard from {}: text {}, image {} bytes, {} files",
                             identity::short(&id),
@@ -764,29 +949,46 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
                         clipboard::apply(clip, id.clone());
                     }
                     Ok(_) => {}
-                    Err(e) => dlog!("clipboard from {}: {e}", identity::short(&id)),
+                    Err(e) => {
+                        let _ = stream.stop(0u32.into());
+                        dlog!("clipboard from {}: {e}", identity::short(&id));
+                    }
                 }
             }
         })
     };
 
-    // File requests (pastes on that PC) arrive on new two-way streams.
+    // File requests (pastes on that PC) arrive on new two-way streams. Every request's
+    // task belongs to this link and ends with it.
     let file_server = {
         let (net, conn, id) = (net.clone(), conn.clone(), id.clone());
         tokio::spawn(async move {
+            let mut requests = tokio::task::JoinSet::new();
             while let Ok((send, recv)) = conn.accept_bi().await {
-                tokio::spawn(serve_file(net.clone(), id.clone(), send, recv));
+                while requests.try_join_next().is_some() {}
+                requests.spawn(serve_file(net.clone(), id.clone(), send, recv));
             }
         })
     };
 
+    // An unpaired PC only gets a few messages: enough to pair.
+    let mut unpaired_left = UNPAIRED_MESSAGES;
     while let Ok(msg) = proto::read(&mut recv).await {
-        on_message(&net, &id, &conn, msg);
+        if !paired(&net, &id) {
+            if unpaired_left == 0 {
+                break;
+            }
+            unpaired_left -= 1;
+        }
+        if let Some(msg) = msg {
+            on_message(&net, &id, &conn, msg);
+        }
     }
 
     file_server.abort();
     clip_reader.abort();
     writer.abort();
+    conn.close(0u32.into(), b"bye");
     dlog!("link down with {}", identity::short(&id));
     {
         let mut inner = net.lock();
@@ -821,14 +1023,18 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
         None => return,
     };
     let mut open_window = false;
+    let mut changed = true;
     {
         let mut inner = net.lock();
+        let pairing_with_it = inner.pairing.as_ref().is_some_and(|p| p.id == id);
         let Some(peer) = inner.peers.get_mut(id) else { return };
         match msg {
             Msg::Hello { name, paired, shares } => {
-                peer.shares = shares;
+                let name = peers::clean_name(&name);
                 let renamed = !name.is_empty() && peer.name != name;
-                if !name.is_empty() {
+                changed = renamed || peer.shares != shares || peer.paired != paired;
+                peer.shares = shares;
+                if renamed {
                     peer.name = name;
                 }
                 let we_trust = peer.paired;
@@ -861,31 +1067,32 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     open_window = true;
                 }
             }
-            Msg::PairAccept => {
-                if let Some(p) = inner.pairing.as_mut().filter(|p| p.id == id) {
+            Msg::PairAccept if pairing_with_it => {
+                if let Some(p) = inner.pairing.as_mut() {
                     p.remote_ok = true;
-                    inner.finish_pairing_if_done();
                 }
+                inner.finish_pairing_if_done();
             }
-            Msg::PairReject => {
-                if inner.pairing.as_ref().is_some_and(|p| p.id == id) {
-                    inner.pairing = None;
-                    inner.notice = Some(format!("{} cancelled pairing.", inner.name_of(id)));
-                }
+            Msg::PairReject if pairing_with_it => {
+                inner.pairing = None;
+                inner.notice = Some(format!("{} cancelled pairing.", inner.name_of(id)));
             }
             Msg::Unpair if peer.paired => {
                 peer.paired = false;
                 inner.notice = Some(format!("{} removed this PC. Pair again to reconnect.", inner.name_of(id)));
                 inner.save_paired();
             }
-            // Keyboard and mouse messages were handled in on_input_message.
-            _ => {}
+            // Keyboard and mouse messages were handled in on_input_message; anything else
+            // (from a PC that isn't paired, or out of turn) changes nothing.
+            _ => changed = false,
         }
     }
     if open_window {
         win::show_main_window();
     }
-    net.publish();
+    if changed {
+        net.publish();
+    }
 }
 
 /// Keyboard and mouse sharing messages. Returns other messages untouched.
@@ -913,8 +1120,10 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
         Msg::Key { .. } => input::diag::key_ignored(),
         Msg::Move { .. } | Msg::Button { .. } | Msg::Wheel { .. } => {}
 
+        // A PC that isn't paired gets no answer at all.
+        Msg::Enter { .. } if !trusted => {}
         Msg::Enter { edge, y } => {
-            if !trusted || !input::available() || net.shared.paused() {
+            if !input::available() || net.shared.paused() {
                 // Can't or won't be controlled right now: send the mouse back.
                 inner.send(id, Msg::TakeOver);
             } else {
@@ -1067,7 +1276,7 @@ fn maintain(net: &Arc<Net>, mdns: &ServiceDaemon, port: u16) {
         }
 
         let pairing_with = inner.pairing.as_ref().map(|p| p.id.clone());
-        for (id, peer) in &inner.peers {
+        for (id, peer) in inner.peers.iter_mut() {
             match &peer.link {
                 Some(link) => {
                     let idle = !peer.paired && pairing_with.as_deref() != Some(id.as_str()) && link.since.elapsed() > UNPAIRED_IDLE;
@@ -1076,7 +1285,11 @@ fn maintain(net: &Arc<Net>, mdns: &ServiceDaemon, port: u16) {
                     }
                 }
                 None => {
-                    if peer.paired && peer.found && net.me < *id && !peer.addrs.is_empty() {
+                    // Paired PCs are dialed while seen on the network, and now and then
+                    // when not (a false "gone" announcement can't keep them apart).
+                    let due = peer.found || peer.dialed.is_none_or(|t| t.elapsed() >= DIAL_UNSEEN_EVERY);
+                    if peer.paired && due && net.me < *id && !peer.addrs.is_empty() {
+                        peer.dialed = Some(Instant::now());
                         dial.push((id.clone(), peer.addrs.clone()));
                     }
                 }
@@ -1086,13 +1299,7 @@ fn maintain(net: &Arc<Net>, mdns: &ServiceDaemon, port: u16) {
         if inner.name_changed {
             inner.name_changed = false;
             announce_again = true;
-            let name = inner.name.clone();
-            let ids: Vec<(String, bool)> =
-                inner.peers.iter().filter(|(_, p)| p.link.is_some()).map(|(id, p)| (id.clone(), p.paired)).collect();
-            for (id, paired) in ids {
-                let shares = inner.shares;
-                inner.send(&id, Msg::Hello { name: name.clone(), paired, shares });
-            }
+            inner.say_hello_to_all();
         }
     }
     if announce_again {

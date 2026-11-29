@@ -41,10 +41,15 @@ pub fn fingerprint(der: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, der).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A well-formed ID: 64 lowercase hex characters (what `fingerprint` makes).
+pub fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// "7F3A…C2D1" for showing an ID to people.
 pub fn short(id: &str) -> String {
-    if id.len() < 8 {
-        return id.to_uppercase();
+    if id.len() < 8 || !id.is_ascii() {
+        return "?".into();
     }
     format!("{}…{}", &id[..4], &id[id.len() - 4..]).to_uppercase()
 }

@@ -130,15 +130,28 @@ pub async fn read_clip(stream: &mut quinn::RecvStream) -> Result<Clip, String> {
     if let Some(files) = &header.files {
         files.check().map_err(|e| format!("file list rejected: {e}"))?;
     }
-    let mut text = vec![0u8; header.text as usize];
-    stream.read_exact(&mut text).await.map_err(|e| e.to_string())?;
-    let mut image = vec![0u8; header.image as usize];
-    stream.read_exact(&mut image).await.map_err(|e| e.to_string())?;
+    let text = read_part(stream, header.text as usize).await?;
+    let image = read_part(stream, header.image as usize).await?;
     Ok(Clip {
         text: (!text.is_empty()).then(|| String::from_utf8_lossy(&text).into_owned()),
         image: (!image.is_empty()).then_some(image),
         files: header.files,
     })
+}
+
+/// `len` bytes, kept as they arrive: memory grows with the data actually sent, not with
+/// the size announced.
+async fn read_part(stream: &mut quinn::RecvStream, len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(len.min(1024 * 1024));
+    let mut buf = vec![0u8; 64 * 1024];
+    while out.len() < len {
+        let want = (len - out.len()).min(buf.len());
+        match stream.read(&mut buf[..want]).await.map_err(|e| e.to_string())? {
+            Some(n) => out.extend_from_slice(&buf[..n]),
+            None => return Err("the copy ended early".into()),
+        }
+    }
+    Ok(out)
 }
 
 /// A paste asking for one file of a copy: sent on a new two-way stream. The answer is
@@ -175,7 +188,9 @@ pub async fn write(stream: &mut quinn::SendStream, msg: &Msg) -> Result<(), Stri
     stream.write_all(&body).await.map_err(|e| e.to_string())
 }
 
-pub async fn read(stream: &mut quinn::RecvStream) -> Result<Msg, String> {
+/// The next message. `Ok(None)` is a message this version doesn't know (say, from a
+/// newer version): it's skipped instead of ending the link.
+pub async fn read(stream: &mut quinn::RecvStream) -> Result<Option<Msg>, String> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len).await.map_err(|e| e.to_string())?;
     let len = u32::from_be_bytes(len) as usize;
@@ -184,5 +199,5 @@ pub async fn read(stream: &mut quinn::RecvStream) -> Result<Msg, String> {
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await.map_err(|e| e.to_string())?;
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
+    Ok(serde_json::from_slice(&body).ok())
 }

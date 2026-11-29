@@ -108,6 +108,15 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // Notice a PC that went away within ~15 s; keep idle links open.
     t.keep_alive_interval(Some(Duration::from_secs(4)));
     t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(15)).expect("valid timeout")));
+    // What the other side may make this PC hold, kept to what HomeKVM uses: the control
+    // stream plus a few file fetches (two-way), a few clipboard copies (one-way), and
+    // buffers that are plenty on a home network. QUIC's defaults allow about 125 MB per
+    // connection. No datagrams: HomeKVM doesn't use them.
+    t.max_concurrent_bidi_streams(16u32.into());
+    t.max_concurrent_uni_streams(4u32.into());
+    t.stream_receive_window((2u32 * 1024 * 1024).into());
+    t.receive_window((8u32 * 1024 * 1024).into());
+    t.datagram_receive_buffer_size(None);
     Arc::new(t)
 }
 
@@ -123,6 +132,10 @@ pub fn server(me: &Identity) -> Result<quinn::ServerConfig, String> {
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| e.to_string())?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
     config.transport_config(transport());
+    // Connection attempts waiting for an answer: a home network never needs many.
+    config.max_incoming(64);
+    config.incoming_buffer_size(64 * 1024);
+    config.incoming_buffer_size_total(4 * 1024 * 1024);
     Ok(config)
 }
 
