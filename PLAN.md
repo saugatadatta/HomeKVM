@@ -147,13 +147,17 @@ Steps:
 2. Publish versioned releases from GitHub Actions: a tag like `v0.5.0` builds the exe and
    attaches it to a GitHub Release. *(Done: v0.5.0 released 2026-11-27.)*
 3. Apply to SignPath Foundation with the repo, license and release. Step-by-step guide:
-   [SIGNING.md](SIGNING.md). The signing step is already in the release workflow, switched
-   off until SignPath is set up.
-4. Once approved, add the SignPath step to the release workflow, so tagged builds are signed
-   before they're attached to the Release. Only CI builds get signed, never local ones.
+   [SIGNING.md](SIGNING.md). *(Applied for.)*
+4. Once approved, set the SignPath variables: the signing step is already in the release
+   workflow, so tagged builds are then signed before they're attached to the Release. Only
+   CI builds get signed, never local ones.
 5. In parallel: the Microsoft Store as a second channel. GitHub Actions builds an MSIX
    package from the same exe on every push and, once Partner Center is set up, submits it
    on every version tag. The Store signs and updates that version. See [STORE.md](STORE.md).
+   *(Submitted 2026-11-28; resubmitting with 0.11.0 after a keyword change.)*
+
+Separately from code signing, every update is signed with HomeKVM's own release key since
+0.11.0, and the app installs only signed updates (see SIGNING.md, "Update signing key").
 
 ## Risk: antivirus false positives
 Global keyboard hooks, input injection, start-at-login and network traffic in one unsigned

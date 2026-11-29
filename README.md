@@ -34,28 +34,35 @@ The window follows Windows' light or dark setting.
 These are the Microsoft Store screenshots, made from a dev build with sample PCs (see
 [STORE.md](STORE.md#store-images)).
 
-## Status
-- Phase 1: tray icon with a status dot, main window, settings, start at sign-in, and
-  detection of the keyboards and mice attached to this PC.
-- Phase 2: PCs find each other on the local network (mDNS), pair with a 6-digit code, and
-  stay connected over encrypted QUIC (TLS 1.3). Place paired PCs left or right; Forget works
-  both ways.
-- Phase 3: keyboard and mouse sharing. Move the mouse past a screen edge onto the PC placed
-  there, along a row of several PCs, and back. Ctrl+Alt+Home (or the tray menu) always brings
-  it back; a dropped connection releases everything; using a controlled PC's own mouse takes
-  it back. Tested on two PCs (0.10.1 on).
-- Phase 4: one shared clipboard for text and images (screenshots too), last copy wins, both
-  ways. Password-manager copies marked private are never sent.
-- Phase 5: files and folders through the same shared clipboard. Copying
-  sends only the list; data moves when you paste. Small copies (under 50 MB by default,
-  adjustable up to 200 MB under Settings, Advanced) paste as real files in any app; bigger
-  ones stream straight into the folder with Explorer's own progress.
+## What it does
+- **Keyboard and mouse:** move the mouse past a screen edge onto the PC placed there, along a
+  row of several PCs, and back; the keys follow the mouse. Ctrl+Alt+Home, the tray menu,
+  Pause or locking the PC always bring it back, a dropped connection releases everything, and
+  touching a controlled PC's own keyboard or mouse takes it back.
+- **Pairing:** PCs on your network show up on their own. Click **Pair** on both, check that
+  they show the same 6-digit code, and confirm on each. Only paired PCs can connect, over an
+  encrypted link (QUIC with TLS 1.3).
+- **Screen layout:** each paired PC goes to the left or right of this one. A **Server** badge
+  shows the PC whose keyboard and mouse are in control.
+- **Shared clipboard:** text and images (screenshots too), last copy wins, both ways. Copies
+  that password managers mark as private are never sent.
+- **Files and folders,** through the same clipboard. Copying sends only the list; the data
+  moves when you paste. Small copies (under 50 MB by default, up to 200 MB under Settings,
+  Advanced) paste as real files in any app; bigger ones stream straight into the folder with
+  Explorer's own progress. Files downloaded from the internet keep that mark.
+- **Updates,** step by step in the Updates panel. Nothing installs until you click **Restart to
+  update**, and only releases signed with HomeKVM's release key are accepted.
+- **Diagnostics:** the hooks, keys, last copies, file pastes and links, with **Copy report**.
 
-Since 0.6.0 the screen cards show a **Server** badge on the PC whose keyboard and mouse
-are in control (when idle, on every PC that shares them), and the window's footer links
-back to this repository.
-
-Next: free code signing (see [SIGNING.md](SIGNING.md)).
+## Where it stands
+- **0.11.0** is a security release (see the [changelog](CHANGELOG.md) and
+  [SECURITY.md](SECURITY.md)). Pairing a new PC needs 0.11 or later on both PCs. Keyboard and
+  mouse sharing has been used on two PCs since 0.10.1.
+- **Code signing:** applied for with SignPath Foundation (see [SIGNING.md](SIGNING.md)).
+  Until it's approved, releases aren't code-signed; updates are still signed with HomeKVM's
+  own release key.
+- **Microsoft Store:** submitted. The first review asked for one change to the search
+  keywords; the next submission is 0.11.0 (see [STORE.md](STORE.md)).
 
 ## Download
 Two ways, same app: a single portable `HomeKVM.exe` from GitHub Releases (below), or the

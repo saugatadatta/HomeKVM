@@ -90,8 +90,11 @@ After it passes certification, every new version tag submits automatically.
 
 ## The Store listing
 HomeKVM is reserved as **HomeKVM** (Store ID `9P4H0H9835CN`, publisher **iAmSaugata**). The
-first submission, 0.10.3, went to certification on 2026-11-28. These are the values it was
-submitted with, so later listing updates stay consistent.
+first submission, 0.10.3, went to certification on 2026-11-28. On 2026-11-29 it came back
+with one change to make: the keyword "mouse without borders" is another product's title
+(policy 10.1.3). The next submission uses the keywords below and the 0.11.0 package (the
+`HomeKVM-store-…` artifact of its build), with the updated certification notes. These are
+the values to submit with, so later listing updates stay consistent.
 
 **Pricing and availability:** Free (base price 0), all worldwide markets, public and
 discoverable, released as soon as it passes certification.

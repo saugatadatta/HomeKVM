@@ -93,12 +93,15 @@ In the repository, under **Settings → Secrets and variables → Actions**:
   switches signing on.
 
 ## 4. Release
-1. Bump `version` in `Cargo.toml` (for example to `0.6.0`), commit and push.
-2. Tag and push: `git tag -a v0.6.0 -m "HomeKVM 0.6.0"`, then `git push origin v0.6.0`.
-3. The workflow builds the exe and sends it to SignPath. **Approve the request on SignPath
-   within an hour**, or the build times out.
-4. The workflow checks the signature and publishes the release with the signed
-   `HomeKVM.exe`.
+1. Bump `version` in `Cargo.toml` (for example to `0.12.0`), add its section to
+   `CHANGELOG.md`, commit and push.
+2. Tag and push: `git tag -a v0.12.0 -m "HomeKVM 0.12.0"`, then `git push origin v0.12.0`.
+   (Version tags can't be moved or deleted once pushed: a repository rule.)
+3. The workflow builds the exe, checks the tag, version and changelog, and sends the exe to
+   SignPath. **Approve the request on SignPath within an hour**, or the build times out.
+4. The workflow checks the code signature, signs the update with the release key (below),
+   attests the build and publishes the release: `HomeKVM.exe`, `HomeKVM.exe.sig` and
+   `HomeKVM.exe.sha256`. Releases are immutable once published.
 
 After the first signed release, update the README: remove "Applied for" from the code
 signing policy and the SmartScreen note from Download.
@@ -109,6 +112,9 @@ installs an update only if `HomeKVM.exe.sig` is a valid Ed25519 signature, over 
 version and the exe's SHA-256, by the key whose public half is built into the app
 (`UPDATE_KEY` in [`src/update_message.rs`](src/update_message.rs)). So a release changed by
 anyone without that key, even with access to the GitHub account, is refused.
+
+Done on 2026-11-29: the public key is in `src/update_message.rs`, and the private key is the
+`UPDATE_SIGNING_KEY` secret of the repository's `release` environment (its only copy).
 
 Set up once (and again only if the key is ever lost or exposed):
 1. On a PC you trust, run

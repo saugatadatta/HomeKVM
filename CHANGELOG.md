@@ -38,6 +38,7 @@ A security release. Update every PC: pairing needs 0.11 on both PCs.
 - A PC that forgot this one shows as "doesn't trust this PC" instead of making this PC
   forget it too; only **Forget** ends a pairing.
 - Builds without keyboard sharing, and dev builds, don't update themselves.
+- Updated libraries: tray-icon 0.27, rcgen 0.14, winreg 0.56 and embed-resource 3.
 
 ### Fixed
 - A damaged settings or paired-PC file is kept as `.bad` and reported, instead of silently
