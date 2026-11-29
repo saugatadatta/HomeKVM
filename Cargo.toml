@@ -21,7 +21,7 @@ eframe = "0.29"
 mdns-sd = { version = "0.13", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 raw-window-handle = "0.6"
-rcgen = "0.13"
+rcgen = "0.14"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
