@@ -102,3 +102,26 @@ In the repository, under **Settings → Secrets and variables → Actions**:
 
 After the first signed release, update the README: remove "Applied for" from the code
 signing policy and the SmartScreen note from Download.
+
+## Update signing key
+Separate from code signing, every GitHub release is signed for the updater. The app
+installs an update only if `HomeKVM.exe.sig` is a valid Ed25519 signature, over the
+version and the exe's SHA-256, by the key whose public half is built into the app
+(`UPDATE_KEY` in [`src/update_message.rs`](src/update_message.rs)). So a release changed by
+anyone without that key, even with access to the GitHub account, is refused.
+
+Set up once (and again only if the key is ever lost or exposed):
+1. On a PC you trust, run `cargo run --example update_sign -- new-key`. It prints the
+   public key as a Rust array and the private key as hex.
+2. Put the array into `UPDATE_KEY` in `src/update_message.rs` and commit it. Until then
+   the app refuses every update, and the release workflow refuses to publish.
+3. Add the private key as the repository **secret** `UPDATE_SIGNING_KEY` (under
+   **Settings → Secrets and variables → Actions**, ideally in the `release` environment).
+   Don't keep any other copy unless it's somewhere as safe as a password manager.
+
+The release workflow signs with the secret, checks the signature against the key built
+into the very exe it publishes, and uploads `HomeKVM.exe.sig` with the release. To check a
+download yourself: `cargo run --example update_sign -- verify HomeKVM.exe <version> HomeKVM.exe.sig`.
+
+A new key means older versions (which have the old public key) can't update to releases
+signed with it; they need a manual download once.

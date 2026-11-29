@@ -13,17 +13,17 @@ every PC. It runs in the tray without admin rights, and only PCs you pair can co
 ## Why HomeKVM
 HomeKVM started out of frustration with PowerToys Mouse Without Borders. It aims at the same
 idea with less to set up and less to go wrong:
-- **One small app.** It runs in the tray, starts with Windows, and needs no admin rights.
-- **Simple pairing.** PCs on your network show up on their own, and you pair them by checking
-  a 6-digit code.
+- **One small app.** It runs in the tray, can start with Windows, and needs no admin rights.
+- **Simple pairing.** PCs on your network show up on their own. Click Pair on both, and check
+  that they show the same 6-digit code.
 - **A clear screen layout.** Each paired PC goes to the left or right of this one.
 - **One shared clipboard.** Text, screenshots and files, last copy wins. Files only move when
   you paste.
 
-See [PLAN.md](PLAN.md) for the design and phases.
+See [PLAN.md](PLAN.md) for the design notes.
 
 ## Screenshots
-Pairing: both PCs show the same 6-digit code, and you trust it on each.
+Pairing: click Pair on both PCs; both show the same 6-digit code, and you trust it on each.
 
 ![A pairing request with its 6-digit code](docs/store/2-screenshot-pairing.png)
 
@@ -80,6 +80,12 @@ version with progress and verifies it, then waits. Nothing installs until you cl
 **Restart to update**; HomeKVM then swaps in the new version and starts again. The Store
 version goes through the same steps through the Microsoft Store.
 
+From 0.11.0 on, an update is installed only if it's signed with HomeKVM's release key: its
+public half is built into the app, and only the release workflow holds the private half
+(see [SIGNING.md](SIGNING.md#update-signing-key)). A release changed by anyone else, even
+with access to this GitHub account, is refused. Each release also has a build-provenance
+attestation from GitHub Actions.
+
 ## Code signing policy
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 [SignPath Foundation](https://signpath.org). *(Applied for; releases are unsigned until it's
@@ -99,11 +105,13 @@ Store instead). Nothing about you or your PCs is sent. On
 your local network it does the following:
 - It announces this PC's name and HomeKVM ID with mDNS, so your other PCs can find it.
 - It talks only to PCs you've paired with a 6-digit code, over an encrypted connection
-  (QUIC with TLS 1.3).
+  (QUIC with TLS 1.3). PCs that aren't paired can only ask to pair, within strict limits.
 - It sends those PCs only what you share: keyboard and mouse input while you control them,
   your clipboard (text, images, file lists), and files when you paste them there.
 
-Settings, the paired-PC list and this PC's key stay on this PC (`%APPDATA%\HomeKVM`).
+Settings and the paired-PC list stay in `%APPDATA%\HomeKVM`. This PC's key stays in
+`%LOCALAPPDATA%\HomeKVM`, encrypted for your Windows account, so it never travels with a
+roaming profile.
 
 ## How the keyboard and mouse hooks are used
 Sharing a keyboard and mouse needs the same Windows features a keylogger would use, so here
@@ -112,20 +120,23 @@ is exactly what HomeKVM does with them. The code is in [`src/input.rs`](src/inpu
 **On the PC you're using** (low-level keyboard and mouse hooks, `WH_KEYBOARD_LL` and
 `WH_MOUSE_LL`):
 - The hooks are installed only while **Share my keyboard and mouse** is on, and removed
-  when you turn it off.
+  when you turn it off. They're also on while another PC controls this one, so touching this
+  PC's own keyboard or mouse always takes control back (screen edges then lead nowhere).
 - While the mouse is on this PC, input goes to Windows as normal. The hooks only notice when
   the cursor reaches a screen edge that has a paired PC next to it, and watch for the
   Ctrl+Alt+Home shortcut. To avoid stuck keys, they remember in memory which keys are held
   down right now. Nothing is written to disk or sent anywhere.
 - Only after the mouse crosses onto another paired PC does input leave this PC. It goes only
   to that PC, over the encrypted connection, until the mouse comes back: by the screen edge,
-  Ctrl+Alt+Home, the tray menu, Pause, or a dropped connection.
+  Ctrl+Alt+Home, the tray menu, Pause, locking this PC (Win+L, Ctrl+Alt+Del), or a dropped
+  connection.
 
 **On the PC being controlled** (`SendInput`):
 - Input is replayed only for a paired PC that has moved its mouse onto this PC, never for
-  anything else.
-- Touching this PC's own keyboard or mouse takes control back at once. When control leaves,
-  any keys or buttons still held down are released.
+  anything else. Forgetting that PC ends it at once.
+- Touching this PC's own keyboard or mouse takes control back at once, and so do
+  Ctrl+Alt+Home, Pause and the tray menu. When control leaves, any keys or buttons still held
+  down are released.
 - Input that HomeKVM replays is marked by Windows as injected, and HomeKVM's hooks ignore it,
   so it never travels further.
 

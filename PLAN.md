@@ -1,7 +1,10 @@
-# HomeKVM — plan
+# HomeKVM — design notes
 
 One small Rust app, the same on every computer. Use one keyboard and mouse across
 computers on your home network, share the clipboard, and copy files by copy and paste.
+
+This started as the plan; every phase below is done. It's kept as the design notes and
+updated where the app changed. The code and the README describe what HomeKVM does today.
 
 ## Goal
 - **Windows only** (Windows 10 and 11). No macOS or Linux versions are planned.
@@ -11,9 +14,9 @@ computers on your home network, share the clipboard, and copy files by copy and 
 ## Principles
 - Simple: one window, one list of devices, one row of screens. No server, no account, no cloud.
 - Runs as you, never as admin: no service and no driver. Start-at-login uses
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and is off until the user turns it
-  on: a new app that registers itself at first start looks like malware persistence to
-  antivirus heuristics.
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (the Microsoft Store version uses its
+  package's startup task), and is off until the user turns it on: a new app that registers
+  itself at first start looks like malware persistence to antivirus heuristics.
 - Secure by default: only devices you pair can connect. Everything is encrypted.
 - Fails safe: if a connection drops, the keyboard and mouse come straight back to the local PC.
   A hotkey (Ctrl+Alt+Home) always returns them too.
@@ -32,10 +35,13 @@ controlled by another PC, so you choose the server by choosing where you sit.
   right now is in charge, so two people can't fight over a cursor.
 
 ## UI (references: Mouse Without Borders, Input Leap / Deskflow, lan-mouse)
-- Screen row: this PC in the middle; drag other devices to its left or right.
-  The touching edge is where the mouse crosses over.
+- Screen row: this PC in the middle; each paired PC is set to the left or right of it (a
+  menu in its row). The touching edge is where the mouse crosses over.
 - Device list: connected, found nearby (Pair), and paired but offline.
-- Pairing: both screens show the same 6-digit code, and you confirm it on each (like Bluetooth).
+- Pairing: you click Pair on both PCs, both screens show the same 6-digit code, and you
+  confirm it on each (like Bluetooth). The code comes from the encrypted session and a
+  random value from each PC, the first one committed before the second is known, so no
+  device in the middle can make the codes match (see `src/tls.rs`).
 - Settings: clipboard text, images, files, start at login, edge delay. Advanced (collapsed):
   the size up to which copied files paste as real files.
 - Tray first: the app always starts hidden in the tray, both at sign-in and when launched by hand.
@@ -48,7 +54,7 @@ controlled by another PC, so you choose the server by choosing where you sit.
   | Blue | Mouse and keyboard are on another PC right now |
   | Gray | No paired PC online |
   | Amber | Sharing paused |
-  | Red | Needs attention (pairing failed, firewall blocked, etc.) |
+  | Red | A pairing request is waiting for you |
   Hovering shows text such as "HomeKVM — connected to Work laptop, Mini PC".
   Colors are never the only signal: the hover text and the menu name the state too.
 - Tray menu: status line, Open HomeKVM, Pause/Resume sharing, Bring mouse back here
@@ -59,11 +65,11 @@ controlled by another PC, so you choose the server by choosing where you sit.
 |---|---|
 | Language | Rust (stable) |
 | UI | `egui` / `eframe`: one small native exe with no web runtime; `tray-icon` for the tray |
-| Network | QUIC (`quinn`) with TLS 1.3 (`rustls`). Mouse moves use unreliable datagrams for low lag; keys, clipboard and files use reliable streams |
-| Identity | Each install makes its own key and self-signed certificate. A device is paired by pinning its certificate fingerprint |
-| Discovery | mDNS on the local network (`mdns-sd`); IP can also be typed by hand |
+| Network | QUIC (`quinn`) with TLS 1.3 (`rustls`). Input goes on the reliable control stream; each clipboard copy and each file on its own stream |
+| Identity | Each install makes its own key and self-signed certificate (key encrypted for the Windows user, in `%LOCALAPPDATA%\HomeKVM`). A device is paired by pinning its certificate fingerprint |
+| Discovery | mDNS on the local network (`mdns-sd`) |
 | Input | Low-level keyboard and mouse hooks to capture; `SendInput` to replay |
-| Clipboard | `arboard` for text and images; Windows file lists (CF_HDROP) for files |
+| Clipboard | The Windows clipboard API directly, for text, images (DIB) and file lists (CF_HDROP) |
 | Config | TOML in `%APPDATA%\HomeKVM` |
 
 ## How the mouse crosses
@@ -105,7 +111,7 @@ Paste, in any app.
   - One copy uses one form, chosen by its total size, so every app sees the same thing.
   - The size limit is a slider under Settings, Advanced: 10 to 200 MB in 10 MB steps, 50 MB by
     default. There's no other size limit, since files only move when you paste.
-  - The cache is emptied when the clipboard changes, after a while, and at the next sign-in.
+  - The cache is emptied when HomeKVM starts and when the next file copy arrives.
   - The PC you copied on must still be on and connected when you paste.
 - **Never sent:** content that password managers mark as private (Windows'
   "exclude from clipboard history" flag).

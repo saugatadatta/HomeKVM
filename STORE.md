@@ -143,7 +143,7 @@ terms:** MIT License, https://github.com/saugatadatta/HomeKVM/blob/main/LICENSE.
 > Borders). runFullTrust is needed for low-level keyboard/mouse hooks, active only when the
 > user turns on sharing, and SendInput on the controlled PC. Input goes only to PCs paired
 > with a 6-digit code, over encrypted LAN; nothing is recorded. Test: install on 2 PCs on one
-> network, pair, set the 2nd PC to Right, move the mouse off the right edge. No self-update.
+> network, click Pair on both, set the 2nd PC to Right, move mouse off right edge. No self-update.
 > Details: github.com/saugatadatta/HomeKVM
 
 **Additional Testing Information** (Supplemental info; kept for every submission):
@@ -155,7 +155,7 @@ terms:** MIT License, https://github.com/saugatadatta/HomeKVM/blob/main/LICENSE.
 > recorded.
 >
 > To test: install on two PCs on the same network, open HomeKVM from the tray on both, click
-> Pair on one and confirm that both show the same code, then set the second PC to "Right" in
+> Pair for the other PC on both and confirm that both show the same code, then set the second PC to "Right" in
 > Other PCs and move the mouse off the right edge of the screen. Copy text on one PC and paste
 > it on the other to test the shared clipboard.
 >
