@@ -63,13 +63,14 @@ pub fn start(shared: Arc<Shared>, redraw: Arc<dyn Fn() + Send + Sync>) {
         redraw();
     });
     let packaged = crate::win::is_packaged();
-    let simulate = cfg!(debug_assertions) && std::env::var_os("HOMEKVM_UPDATE_DEMO").is_some();
     std::thread::Builder::new()
         .name("update".into())
         .spawn(move || {
-            if simulate {
-                simulate_steps(set)
-            } else if packaged {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("HOMEKVM_UPDATE_DEMO").is_some() {
+                return simulate_steps(set);
+            }
+            if packaged {
                 store::run(set)
             } else {
                 run_github(set)
@@ -80,6 +81,7 @@ pub fn start(shared: Arc<Shared>, redraw: Arc<dyn Fn() + Send + Sync>) {
 
 /// Dev builds only (HOMEKVM_UPDATE_DEMO=1): walks the Updates panel through every step
 /// with a pretend version, without the network, to check how each step looks.
+#[cfg(debug_assertions)]
 fn simulate_steps(set: Set) {
     let version = "0.10.9".to_string();
     eprintln!("[update] simulating the update steps");

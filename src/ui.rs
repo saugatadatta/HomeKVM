@@ -329,16 +329,10 @@ impl App {
     fn layout_card(&mut self, ui: &mut Ui) {
         // The PCs on each side (paired only; the layout stores their IDs).
         let paired = |id: &String| self.view.peer(id).filter(|p| p.paired).cloned();
-        let demo = demo_layout();
-        let sample = |name: &str| PeerView { id: name.into(), name: name.into(), paired: true, connected: true, ..Default::default() };
+        let demo = store_demo();
         let (lefts, rights): (Vec<PeerView>, Vec<PeerView>) = if demo {
-            // Dev-only preview, never saved. HOMEKVM_DEMO=full puts two PCs on the left.
-            let full = std::env::var_os("HOMEKVM_DEMO").is_some_and(|v| v == "full");
-            let mut lefts = vec![sample("CREATORX")];
-            if full {
-                lefts.push(sample("Old MacBook"));
-            }
-            (lefts, vec![sample("Office PC")])
+            // Dev-only preview for Store screenshots, never saved.
+            demo::layout()
         } else {
             let l = &self.cfg.layout;
             (l.left.iter().filter_map(paired).collect(), l.right.iter().filter_map(paired).collect())
@@ -812,7 +806,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.hide_instead_of_close(ctx);
-        self.view = if store_demo() { demo_view() } else { self.shared.net() };
+        self.view = if store_demo() { demo::view() } else { self.shared.net() };
         apply_settings(&self.cfg, &self.attached);
         // Tell paired PCs when this PC starts or stops sharing its keyboard and mouse.
         let sharing = shares_input(&self.cfg, &self.attached);
@@ -853,7 +847,6 @@ impl eframe::App for App {
                         right = self.right_column(ui, extra_r);
                     });
                 });
-                layout_log(&format!("columns: left {left:.1} right {right:.1} extra {extra_l:.1}/{extra_r:.1}"));
                 if (left - self.left_natural).abs() > 0.5 || (right - self.right_natural).abs() > 0.5 {
                     self.left_natural = left;
                     self.right_natural = right;
@@ -868,7 +861,6 @@ impl eframe::App for App {
                 // The cursor sits just below the last widget, whatever the panel's size.
                 let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
                 needed_height = (bottom + MARGIN).clamp(300.0, 1200.0);
-                layout_log(&format!("window: needed {needed_height:.1}"));
             });
 
         // Fit the fixed-width window to its content so nothing is ever cut off,
@@ -909,40 +901,87 @@ pub fn apply_settings(cfg: &Config, attached: &Attached) {
     crate::clipboard::set_options(cfg.clipboard_text, cfg.clipboard_images, cfg.send_files, cfg.real_file_limit_mb);
 }
 
-/// Dev builds only: HOMEKVM_DEMO=1 fills the screen layout with sample PCs.
-fn demo_layout() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("HOMEKVM_DEMO").is_some_and(|v| v == "1" || v == "full") || store_demo()
-}
-
 /// Dev builds only: HOMEKVM_DEMO=store shows sample PCs, settings and diagnostics
 /// everywhere, for Microsoft Store screenshots (no real names or addresses);
-/// HOMEKVM_DEMO=store-pair adds a pairing request.
+/// HOMEKVM_DEMO=store-pair adds a pairing request. Release builds don't contain it.
 fn store_demo() -> bool {
-    cfg!(debug_assertions) && std::env::var("HOMEKVM_DEMO").is_ok_and(|v| v.starts_with("store"))
+    demo::on()
 }
 
-/// The sample network for Store screenshots.
-fn demo_view() -> NetView {
-    let pc = |id: &str, paired: bool, addr: &str| PeerView {
-        id: id.into(),
-        name: id.into(),
-        paired,
-        connected: paired,
-        found: true,
-        shares: false,
-        addr: Some(addr.into()),
-    };
-    NetView {
-        my_id: "7F3A…C21B".into(),
-        peers: vec![pc("CREATORX", true, "192.168.1.24"), pc("Office PC", true, "192.168.1.31"), pc("Media PC", false, "192.168.1.40")],
-        pairing: std::env::var("HOMEKVM_DEMO").is_ok_and(|v| v == "store-pair").then(|| PairingView {
-            id: "Media PC".into(),
-            name: "Media PC".into(),
-            code: "482 913".into(),
-            incoming: true,
-            confirmed: false,
-        }),
-        ..Default::default()
+#[cfg(debug_assertions)]
+mod demo {
+    use crate::activity::Health;
+    use crate::state::{NetView, PairingView, PeerView};
+
+    fn mode() -> &'static str {
+        static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        MODE.get_or_init(|| std::env::var("HOMEKVM_DEMO").unwrap_or_default())
+    }
+
+    pub fn on() -> bool {
+        mode().starts_with("store")
+    }
+
+    /// The sample screen layout.
+    pub fn layout() -> (Vec<PeerView>, Vec<PeerView>) {
+        let sample = |name: &str| PeerView { id: name.into(), name: name.into(), paired: true, connected: true, ..Default::default() };
+        (vec![sample("CREATORX")], vec![sample("Office PC")])
+    }
+
+    /// The sample network.
+    pub fn view() -> NetView {
+        let pc = |id: &str, paired: bool, addr: &str| PeerView {
+            id: id.into(),
+            name: id.into(),
+            paired,
+            connected: paired,
+            found: true,
+            shares: false,
+            addr: Some(addr.into()),
+        };
+        NetView {
+            my_id: "7F3A…C21B".into(),
+            peers: vec![pc("CREATORX", true, "192.168.1.24"), pc("Office PC", true, "192.168.1.31"), pc("Media PC", false, "192.168.1.40")],
+            pairing: (mode() == "store-pair").then(|| PairingView {
+                id: "Media PC".into(),
+                name: "Media PC".into(),
+                code: "482 913".into(),
+                incoming: true,
+                confirmed: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Sample Diagnostics lines.
+    pub fn diagnostics() -> Vec<(Health, &'static str, String)> {
+        vec![
+            (Health::Ok, "Hooks", "keyboard on · mouse on".into()),
+            (Health::Ok, "Keys", "captured 1,284 · sent 1,284 · received 0 · typed 0".into()),
+            (Health::Ok, "Copy sent", "text 2.1 KB · 3 min ago".into()),
+            (Health::Ok, "Copy got", "image 1920×1080 · just now".into()),
+            (Health::Ok, "Files", "pasted 4 (86.2 MB) · sent 2 (12.4 MB) · 9 min ago".into()),
+            (Health::Ok, "Link", "CREATORX, Office PC · encrypted".into()),
+        ]
+    }
+}
+
+#[cfg(not(debug_assertions))]
+mod demo {
+    use crate::activity::Health;
+    use crate::state::{NetView, PeerView};
+
+    pub fn on() -> bool {
+        false
+    }
+    pub fn layout() -> (Vec<PeerView>, Vec<PeerView>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn view() -> NetView {
+        NetView::default()
+    }
+    pub fn diagnostics() -> Vec<(Health, &'static str, String)> {
+        Vec::new()
     }
 }
 
@@ -1008,7 +1047,8 @@ fn apply_theme(ctx: &Context) {
             w.open = look(p.hov, p.ac);
         });
     }
-    let theme = match std::env::var("HOMEKVM_THEME").ok().filter(|_| cfg!(debug_assertions)).as_deref() {
+    let chosen = if cfg!(debug_assertions) { std::env::var("HOMEKVM_THEME").ok() } else { None };
+    let theme = match chosen.as_deref() {
         Some("light") => egui::ThemePreference::Light,
         Some("dark") => egui::ThemePreference::Dark,
         _ => egui::ThemePreference::System,
@@ -1529,14 +1569,7 @@ fn fit(ui: &Ui, s: &str, max_width: f32, max: f32, font: fn(f32) -> FontId) -> (
 /// The Diagnostics lines: health, label and what happened.
 fn diagnostics(view: &NetView) -> Vec<(Health, &'static str, String)> {
     if store_demo() {
-        return vec![
-            (Health::Ok, "Hooks", "keyboard on · mouse on".into()),
-            (Health::Ok, "Keys", "captured 1,284 · sent 1,284 · received 0 · typed 0".into()),
-            (Health::Ok, "Copy sent", "text 2.1 KB · 3 min ago".into()),
-            (Health::Ok, "Copy got", "image 1920×1080 · just now".into()),
-            (Health::Ok, "Files", "pasted 4 (86.2 MB) · sent 2 (12.4 MB) · 9 min ago".into()),
-            (Health::Ok, "Link", "CREATORX, Office PC · encrypted".into()),
-        ];
+        return demo::diagnostics();
     }
     let (hooks_h, hooks) = crate::input::diag::hooks_row();
     let (keys_h, keys) = crate::input::diag::keys_row();
@@ -1609,24 +1642,4 @@ fn diag_row(ui: &mut Ui, health: Health, label: &str, value: &str) {
     if shown != value {
         response.on_hover_text(value);
     }
-}
-
-/// Dev only: with HOMEKVM_LAYOUT_LOG=1, prints layout measurements when they change.
-fn layout_log(line: &str) {
-    use std::sync::Mutex;
-    static LAST: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    if !cfg!(debug_assertions) || std::env::var_os("HOMEKVM_LAYOUT_LOG").is_none() {
-        return;
-    }
-    let key = line.split(':').next().unwrap_or("").to_string();
-    let mut last = LAST.lock().unwrap();
-    if let Some(old) = last.iter_mut().find(|l| l.split(':').next() == Some(key.as_str())) {
-        if old == line {
-            return;
-        }
-        *old = line.to_string();
-    } else {
-        last.push(line.to_string());
-    }
-    eprintln!("[layout] {line}");
 }
