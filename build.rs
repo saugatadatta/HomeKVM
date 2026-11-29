@@ -95,6 +95,12 @@ END
     let rc_path = out.join("homekvm.rc");
     std::fs::write(&rc_path, rc).expect("write resource script");
     embed_resource::compile(&rc_path, embed_resource::NONE);
+
+    // The exe's own DLL imports load only from System32, never from the folder the exe
+    // sits in (often Downloads). Microsoft's linker only (the release builds).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
 }
 
 fn forward_slashes(p: &Path) -> String {

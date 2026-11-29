@@ -1,0 +1,4 @@
+# Release builds (Microsoft's toolchain) include the C runtime, so HomeKVM.exe needs no
+# runtime DLL (one that could be planted next to it) and runs without the VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

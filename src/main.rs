@@ -25,6 +25,7 @@ mod tray;
 mod vfiles;
 mod ui;
 mod update;
+mod update_message;
 mod win;
 
 use std::sync::Arc;
@@ -32,7 +33,32 @@ use std::sync::Arc;
 /// Two columns side by side; the height fits the content (ui.rs).
 pub const WINDOW_WIDTH: f32 = 860.0;
 
+/// Windows loads DLLs that HomeKVM asks for by name only from its own System32 folder,
+/// never from the folder the exe sits in (often Downloads, where anything can be
+/// dropped) or the current folder. The exe's own imports get the same rule from the
+/// linker (build.rs).
+fn harden_dll_loading() {
+    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let empty = [0u16];
+    unsafe {
+        SetDllDirectoryW(empty.as_ptr());
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// Release builds have no console: problems before the window exists are shown in a
+/// message box.
+fn tell_user(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("HomeKVM"));
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 fn main() {
+    harden_dll_loading();
     // One copy per user session. Starting it again opens the running copy's window.
     // Right after an update, the previous version is still closing: wait for it.
     let after_update = std::env::args().any(|a| a == update::AFTER_UPDATE);
@@ -51,7 +77,7 @@ fn main() {
 
     let cfg = config::load();
     if let Err(e) = autostart::apply(cfg.start_at_login) {
-        eprintln!("start at login: {e}");
+        autostart::remember_error(format!("Start when I sign in: {e}"));
     }
 
     let shared = Arc::new(state::Shared::default());
@@ -96,6 +122,6 @@ fn main() {
         }),
     );
     if let Err(e) = result {
-        eprintln!("HomeKVM window failed: {e}");
+        tell_user(&format!("HomeKVM's window couldn't start: {e}"));
     }
 }

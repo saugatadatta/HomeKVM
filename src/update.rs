@@ -4,9 +4,12 @@
 //!
 //! 1. **Checking**: a minute after start, then once a day, and on "Check now".
 //! 2. **Downloading**, with progress. GitHub: the release's `HomeKVM.exe`, which must
-//!    match the `HomeKVM.exe.sha256` published with the release (and, if this copy is
-//!    code-signed, be validly signed too). Store: the Store downloads the new package; if
-//!    it can't do that silently, the panel asks first ("Download") and the Store shows its
+//!    carry a valid `HomeKVM.exe.sig`: an Ed25519 signature, made by the release build
+//!    with a key only it holds, over the version and the exe's SHA-256. The public key
+//!    is built into HomeKVM (`UPDATE_KEY` in update_message.rs), so a release changed by anyone else, even
+//!    with access to the GitHub account, is refused. (A code-signed copy also requires
+//!    a validly code-signed update.) Store: the Store downloads the new package; if it
+//!    can't do that silently, the panel asks first ("Download") and the Store shows its
 //!    own prompt.
 //! 3. **Ready**: nothing is installed until the user clicks "Restart to update".
 //! 4. **Installing**. GitHub: rename the running exe to `HomeKVM.old.exe` (Windows allows
@@ -15,9 +18,12 @@
 //!    Store installs the package, and Windows starts HomeKVM again (it's registered for
 //!    restart).
 //!
-//! Development builds go through the same steps but never install.
+//! Development builds don't check unless HOMEKVM_UPDATE_CHECK=1, and never install.
+//! Builds without keyboard sharing (`--no-default-features`) don't update themselves:
+//! the release exe has keyboard sharing.
 
 use crate::state::{Shared, UpdateState};
+use crate::update_message::{signed_message, UPDATE_KEY};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
@@ -25,7 +31,7 @@ use std::time::{Duration, Instant};
 
 const LATEST: &str = "https://api.github.com/repos/saugatadatta/HomeKVM/releases/latest";
 const ASSET: &str = "HomeKVM.exe";
-const CHECKSUM: &str = "HomeKVM.exe.sha256";
+const SIGNATURE: &str = "HomeKVM.exe.sig";
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// The exe is about 7 MB; anything far bigger isn't ours.
@@ -72,11 +78,28 @@ pub fn start(shared: Arc<Shared>, redraw: Arc<dyn Fn() + Send + Sync>) {
             }
             if packaged {
                 store::run(set)
+            } else if let Some(why) = github_updates_off() {
+                set(UpdateState::Failed(why.into()))
             } else {
                 run_github(set)
             }
         })
         .ok();
+}
+
+/// Why this copy doesn't update itself from GitHub, if it doesn't.
+fn github_updates_off() -> Option<&'static str> {
+    if !cfg!(feature = "input") {
+        // The release exe has keyboard sharing; this build was made without it on purpose.
+        return Some("this build (without keyboard sharing) doesn't update itself");
+    }
+    if cfg!(debug_assertions) && std::env::var_os("HOMEKVM_UPDATE_CHECK").is_none() {
+        return Some("dev build: update checks are off (HOMEKVM_UPDATE_CHECK=1 turns them on)");
+    }
+    if UPDATE_KEY == [0; 32] {
+        return Some("this build has no update key, so it can't check updates");
+    }
+    None
 }
 
 /// Dev builds only (HOMEKVM_UPDATE_DEMO=1): walks the Updates panel through every step
@@ -141,15 +164,15 @@ fn run_github(set: Set) {
     remove_old_exe();
     let mut schedule = Schedule::new();
     // The downloaded, verified update waiting for "Restart to update".
-    let mut ready: Option<(String, PathBuf)> = None;
+    let mut ready: Option<Staged> = None;
     loop {
         std::thread::sleep(Duration::from_millis(300));
         DOWNLOAD_NOW.store(false, SeqCst); // only the Store version asks first
         if INSTALL_NOW.swap(false, SeqCst) {
-            if let Some((version, exe)) = ready.take() {
+            if let Some(Staged { version, path: exe, sha256 }) = ready.take() {
                 if INSTALLS {
                     set(UpdateState::Installing(version.clone()));
-                    if let Err(e) = install(&exe) {
+                    if let Err(e) = install(&exe, &sha256) {
                         set(UpdateState::Failed(format!("couldn't install {version}: {e}")));
                     }
                 } else {
@@ -163,42 +186,79 @@ fn run_github(set: Set) {
             continue;
         }
         set(UpdateState::Checking);
-        let staged = ready.as_ref().map(|(v, _)| v.as_str());
+        let staged = ready.as_ref().map(|s| s.version.as_str());
         match check_and_download(&set, staged) {
             Ok(Found::UpToDate) => set(UpdateState::UpToDate),
             Ok(Found::AlreadyReady) => set(UpdateState::Ready(staged.unwrap_or_default().to_string())),
-            Ok(Found::Downloaded(version, path)) => {
-                if let Some((_, old)) = ready.replace((version.clone(), path)) {
-                    let _ = std::fs::remove_file(old);
+            Ok(Found::Downloaded(new)) => {
+                let version = new.version.clone();
+                if let Some(old) = ready.replace(new) {
+                    let _ = std::fs::remove_file(old.path);
                 }
                 set(UpdateState::Ready(version));
             }
             // A failed re-check doesn't lose an update that's already waiting.
             Err(e) => match &ready {
-                Some((version, _)) => set(UpdateState::Ready(version.clone())),
+                Some(s) => set(UpdateState::Ready(s.version.clone())),
                 None => set(UpdateState::Failed(e)),
             },
         }
     }
 }
 
+/// A downloaded and verified update.
+struct Staged {
+    version: String,
+    path: PathBuf,
+    /// Its SHA-256, checked again right before installing.
+    sha256: String,
+}
+
 enum Found {
     UpToDate,
     /// The latest version is the one already downloaded.
     AlreadyReady,
-    Downloaded(String, PathBuf),
+    Downloaded(Staged),
 }
 
-/// "0.6.0" or "v0.6.0" -> (0, 6, 0).
+/// "0.6.0" or "v0.6.0" -> (0, 6, 0). Exactly three numbers: anything else (such as
+/// "v0.11.0-rc1") isn't a release this updater takes.
 fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = v.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
-    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+    let parts: Vec<&str> = v.trim().strip_prefix('v').unwrap_or(v.trim()).split('.').collect();
+    let number = |p: &str| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten();
+    match parts.as_slice() {
+        [a, b, c] => Some((number(a)?, number(b)?, number(c)?)),
+        _ => None,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::tls::to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+
+/// Is `signature` (hex) a valid signature by [`UPDATE_KEY`] for this version and exe?
+fn signature_ok(version: &str, sha256: &str, signature: &str) -> bool {
+    let Some(sig) = hex_bytes(signature.trim()) else { return false };
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &UPDATE_KEY);
+    UPDATE_KEY != [0; 32] && key.verify(signed_message(version, sha256).as_bytes(), &sig).is_ok()
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
 #[derive(serde::Deserialize)]
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -211,21 +271,33 @@ struct Asset {
 fn check_and_download(set: &Set, staged: Option<&str>) -> Result<Found, String> {
     let body = https_get(LATEST, 1024 * 1024, None)?;
     let release: Release = serde_json::from_slice(&body).map_err(|_| "unexpected reply from GitHub".to_string())?;
+    if release.draft || release.prerelease {
+        return Ok(Found::UpToDate);
+    }
     let latest = parse_version(&release.tag_name).ok_or("unexpected version on GitHub")?;
     let current = parse_version(env!("CARGO_PKG_VERSION")).ok_or("bad own version")?;
     if latest <= current {
         return Ok(Found::UpToDate);
     }
-    let version = release.tag_name.trim_start_matches('v').to_string();
+    let version = format!("{}.{}.{}", latest.0, latest.1, latest.2);
     if staged == Some(version.as_str()) {
         return Ok(Found::AlreadyReady);
     }
     let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let exe_url = url(ASSET).ok_or("the release has no HomeKVM.exe")?;
-    let sum_url = url(CHECKSUM).ok_or("the release has no checksum")?;
+    let sig_url = url(SIGNATURE).ok_or("the release isn't signed for updates")?;
+
+    // Can this copy replace itself where it is? (Not in Program Files, for one.)
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !folder_writable(&me) {
+        return Err(format!(
+            "HomeKVM can't update itself in {}: download {version} from GitHub instead",
+            me.parent().map(|p| p.display().to_string()).unwrap_or_default()
+        ));
+    }
 
     set(UpdateState::Downloading { version: version.clone(), percent: 0 });
-    let expected = String::from_utf8_lossy(&https_get(&sum_url, 1024, None)?).trim().to_lowercase();
+    let signature = String::from_utf8_lossy(&https_get(&sig_url, 1024, None)?).into_owned();
     let mut shown = 0u8;
     let mut progress = |done: usize, total: usize| {
         if let Some(percent) = done.saturating_mul(100).checked_div(total) {
@@ -237,24 +309,30 @@ fn check_and_download(set: &Set, staged: Option<&str>) -> Result<Found, String> 
         }
     };
     let exe = https_get(&exe_url, MAX_EXE, Some(&mut progress))?;
-    let actual: String =
-        ring::digest::digest(&ring::digest::SHA256, &exe).as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if !expected.starts_with(&actual) {
-        return Err("the download didn't match its checksum".into());
+    let sha256 = sha256_hex(&exe);
+    if !signature_ok(&version, &sha256, &signature) {
+        return Err("the download isn't signed by HomeKVM's release key".into());
     }
 
     let dir = update_dir().ok_or("no local app data folder")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("HomeKVM-{version}.exe"));
-    std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
+    crate::files::write_atomic(&path, &exe)?;
 
-    // A signed HomeKVM only ever replaces itself with a signed HomeKVM.
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    // A code-signed HomeKVM only ever replaces itself with a code-signed HomeKVM.
     if signature_valid(&me) && !signature_valid(&path) {
         let _ = std::fs::remove_file(&path);
-        return Err("the new version isn't properly signed".into());
+        return Err("the new version isn't properly code-signed".into());
     }
-    Ok(Found::Downloaded(version, path))
+    Ok(Found::Downloaded(Staged { version, path, sha256 }))
+}
+
+/// Can a file be created next to `exe`?
+fn folder_writable(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else { return false };
+    let probe = dir.join(format!("HomeKVM-update-check-{}.tmp", std::process::id()));
+    let ok = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 fn update_dir() -> Option<PathBuf> {
@@ -266,13 +344,19 @@ fn old_exe_path(exe: &Path) -> PathBuf {
     exe.with_file_name("HomeKVM.old.exe")
 }
 
-/// Swap the running exe for the new one, start it and quit.
-fn install(new_exe: &Path) -> Result<(), String> {
+/// Swap the running exe for the new one, start it and quit. The downloaded file is
+/// checked again first: it must still be exactly what was verified.
+fn install(new_exe: &Path, sha256: &str) -> Result<(), String> {
+    let bytes = std::fs::read(new_exe).map_err(|e| e.to_string())?;
+    if sha256_hex(&bytes) != sha256 {
+        let _ = std::fs::remove_file(new_exe);
+        return Err("the downloaded update changed after it was checked".into());
+    }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let old = old_exe_path(&me);
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&me, &old).map_err(|e| format!("can't rename the running app ({e})"))?;
-    if let Err(e) = std::fs::copy(new_exe, &me) {
+    if let Err(e) = crate::files::write_atomic(&me, &bytes) {
         // Put the old one back so HomeKVM still starts next time.
         let _ = std::fs::rename(&old, &me);
         return Err(format!("can't write the new version ({e})"));
@@ -637,6 +721,7 @@ mod store {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+    use crate::update_message::{signed_message, UPDATE_KEY};
 
     #[test]
     fn versions() {
@@ -644,6 +729,31 @@ mod tests {
         assert_eq!(parse_version("0.10.2"), Some((0, 10, 2)));
         assert!(parse_version("v0.7.0") > parse_version("0.6.9"));
         assert_eq!(parse_version("latest"), None);
+        assert_eq!(parse_version("v0.11.0-rc1"), None);
+        assert_eq!(parse_version("v0.11"), None);
+        assert_eq!(parse_version("v1.2.3.4"), None);
+        assert_eq!(parse_version("v+1.2.3"), None);
+    }
+
+    #[test]
+    fn update_signatures() {
+        use ring::signature::KeyPair;
+        // A throwaway key, not the release key: checks the message and the check itself.
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("key");
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("pair");
+        let msg = signed_message("1.2.3", "ab");
+        let sig = pair.sign(msg.as_bytes());
+        let public = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pair.public_key().as_ref());
+        assert!(public.verify(msg.as_bytes(), sig.as_ref()).is_ok());
+        assert!(public.verify(signed_message("1.2.4", "ab").as_bytes(), sig.as_ref()).is_err());
+        assert!(public.verify(signed_message("1.2.3", "ac").as_bytes(), sig.as_ref()).is_err());
+        // With no key built in, nothing passes.
+        if UPDATE_KEY == [0; 32] {
+            assert!(!super::signature_ok("1.2.3", "ab", &crate::tls::to_hex(sig.as_ref())));
+        }
+        assert_eq!(super::hex_bytes("0aff"), Some(vec![0x0a, 0xff]));
+        assert_eq!(super::hex_bytes("0g"), None);
     }
 
     /// Talks to GitHub: run with `cargo test live_release -- --ignored`.

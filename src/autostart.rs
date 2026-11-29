@@ -15,6 +15,17 @@ const STARTUP_TASK_ID: &str = "HomeKVMStartup";
 /// register a dev build to start at sign-in.
 pub const APPLIES: bool = !cfg!(debug_assertions);
 
+/// A problem applying the setting at start, shown when the window opens.
+static ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn remember_error(text: String) {
+    let _ = ERROR.set(text);
+}
+
+pub fn error() -> Option<String> {
+    ERROR.get().cloned()
+}
+
 /// HomeKVM is already set to start at sign-in (by any version). Read-only.
 pub fn is_registered() -> bool {
     if crate::win::is_packaged() {
