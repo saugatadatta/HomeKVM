@@ -3,6 +3,51 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [0.11.0]
+
+A security release. Update every PC: pairing needs 0.11 on both PCs.
+
+### Security
+- Files pasted from another PC are checked: a file list with any name that could reach
+  outside the paste folder (a drive, `..`, a network path, a device name) is refused.
+- Pairing can't be tricked anymore: the code is made from both PCs' random values, and the
+  PC that starts commits to its value before it sees the other one.
+- Updates from GitHub must be signed with HomeKVM's release key, which is built into the
+  app. Versions like `-rc1`, drafts and prereleases are ignored, and the download is
+  checked again right before it's installed.
+- PCs that aren't paired can only ask to pair, within strict limits on connections,
+  messages, memory and time; links always close cleanly.
+- A paired PC that controls this one can always be taken back: by touching this PC's
+  keyboard or mouse (even with sharing off), Ctrl+Alt+Home, Pause or the tray menu.
+  Forgetting a PC ends its control at once.
+- This PC's key moved to `%LOCALAPPDATA%\HomeKVM` and is encrypted for your Windows account.
+- DLLs load only from Windows' System32 folder, never from the folder HomeKVM.exe is in.
+- Images from other PCs must be well-formed, files keep their "downloaded from the internet"
+  mark, and links inside copied folders aren't followed.
+- The release workflow builds without any write token or secret, pins its actions, and
+  attests where each exe came from.
+
+### Changed
+- Pairing: click **Pair** on both PCs. A request from another PC no longer pops up the
+  window; it shows in the list ("Wants to pair") and the tray turns to "Pairing request".
+  **Codes match** can be clicked once the code has been on screen for a moment, and the
+  pairing box shows the other PC's ID.
+- **Pause** pauses everything: the clipboard and files too, not only the keyboard and mouse.
+- Locking this PC (Win+L, Ctrl+Alt+Del) while the mouse is on another PC brings it back, so
+  no key stays held down there.
+- A PC that forgot this one shows as "doesn't trust this PC" instead of making this PC
+  forget it too; only **Forget** ends a pairing.
+- Builds without keyboard sharing, and dev builds, don't update themselves.
+
+### Fixed
+- A damaged settings or paired-PC file is kept as `.bad` and reported, instead of silently
+  starting over.
+- A copy in a folder HomeKVM can't write to (such as Program Files) says so, instead of
+  downloading the update again every day.
+- Copying a big or slow folder no longer holds up the clipboard.
+- Pushing the mouse against the top or bottom of another PC's screen no longer sends
+  messages for nothing.
+
 ## [0.10.5]
 
 ### Changed
