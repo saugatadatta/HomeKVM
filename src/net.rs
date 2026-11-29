@@ -310,6 +310,8 @@ struct Inner {
     invites: HashMap<String, Invite>,
     /// PCs whose pairing request recently ended without pairing: asked to wait a bit.
     quiet: HashMap<String, Instant>,
+    /// PCs the user forgot here (saved in peers.toml): only they are told so.
+    forgotten: Vec<String>,
     connecting: HashSet<String>,
     notice: Option<String>,
     /// mDNS full name -> peer ID, to handle "service removed".
@@ -349,6 +351,8 @@ struct Peer {
     dialed: Option<Instant>,
     /// Its protocol version (from Hello).
     version: u32,
+    /// Paired here, but it says it doesn't trust this PC (it forgot it, or lost its list).
+    untrusted_back: bool,
 }
 
 struct Link {
@@ -399,7 +403,7 @@ const MAX_INVITES: usize = 8;
 
 impl Inner {
     fn online(&self, id: &str) -> bool {
-        self.peers.get(id).is_some_and(|p| p.paired && p.link.is_some())
+        self.peers.get(id).is_some_and(|p| p.paired && !p.untrusted_back && p.link.is_some())
     }
 
     /// Input comes back to this PC; `place` puts the cursor at that edge.
@@ -465,7 +469,7 @@ impl Inner {
             .filter(|(_, p)| p.paired)
             .map(|(id, p)| Paired { id: id.clone(), name: p.name.clone() })
             .collect();
-        if let Err(e) = peers::save(&list) {
+        if let Err(e) = peers::save(&list, &self.forgotten) {
             eprintln!("saving paired PCs: {e}");
         }
     }
@@ -492,7 +496,9 @@ impl Inner {
         dlog!("paired with {}", identity::short(&id));
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.paired = true;
+            peer.untrusted_back = false;
         }
+        self.forgotten.retain(|f| *f != id);
         self.notice = None;
         self.save_paired();
         // Tell the other side we trust it now (it reached the same result).
@@ -606,8 +612,17 @@ async fn run(
     dlog!("this PC {} listening on UDP {port}", identity::short(&me.id));
 
     let mut inner = Inner { name, ..Default::default() };
-    for p in peers::load() {
+    let saved = peers::load();
+    for p in saved.paired {
         inner.peers.insert(p.id, Peer { name: p.name, paired: true, ..Default::default() });
+    }
+    inner.forgotten = saved.forgotten;
+    if saved.damaged {
+        inner.notice = Some(
+            "The list of paired PCs couldn't be read, so this PC starts with none (a copy is in peers.toml.bad). \
+             The other PCs still trust this one: pair again, or put the copy back."
+                .into(),
+        );
     }
     let net = Arc::new(Net {
         me: me.id.clone(),
@@ -826,6 +841,8 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
             let mut inner = net.lock();
             inner.release_control_with(&id);
             inner.send(&id, Msg::Unpair);
+            inner.forgotten.retain(|f| *f != id);
+            inner.forgotten.push(id.clone());
             if let Some(peer) = inner.peers.get_mut(&id) {
                 peer.paired = false;
                 // Give the Unpair message a moment to go out, then hang up.
@@ -1214,16 +1231,28 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     return net.publish();
                 }
                 if we_trust && !paired {
-                    // The other PC forgot us; trust has to be mutual.
-                    peer.paired = false;
+                    // It doesn't trust this PC (any more). Only an explicit Unpair ends
+                    // trust here, so one PC losing its list never spreads to the others.
+                    let first = !peer.untrusted_back;
+                    peer.untrusted_back = true;
                     inner.release_control_with(id);
-                    inner.notice =
-                        Some(format!("{} no longer trusts this PC. Pair again to reconnect.", inner.name_of(id)));
-                    inner.save_paired();
-                } else if !we_trust && paired && inner.pairing.is_none() {
-                    // It trusts us but we don't know it (we forgot it): tell it.
+                    if first {
+                        inner.notice = Some(format!(
+                            "{} doesn't trust this PC. Forget it here, then pair again.",
+                            inner.name_of(id)
+                        ));
+                    }
+                } else if we_trust && paired {
+                    peer.untrusted_back = false;
+                    if renamed {
+                        inner.save_paired();
+                    }
+                } else if !we_trust && paired && inner.pairing.is_none() && inner.forgotten.iter().any(|f| f == id) {
+                    // It trusts us, but the user forgot it here: tell it.
                     inner.send(id, Msg::Unpair);
-                } else if we_trust && renamed {
+                } else if !we_trust && !paired && inner.forgotten.iter().any(|f| f == id) {
+                    // It has forgotten this PC too: nothing more to tell it.
+                    inner.forgotten.retain(|f| f != id);
                     inner.save_paired();
                 }
             }

@@ -99,6 +99,9 @@ struct FilesData {
     cf_contents: u16,
     cf_effect: u16,
     cf_marker: u16,
+    /// "UntrustedDragDrop": offered when some file came from the internet, so Explorer
+    /// marks the virtual files it creates as from the internet too.
+    cf_untrusted: u16,
     /// Real-file mode: the top-level paths in the cache, once fetched.
     fetched: Mutex<Option<Vec<PathBuf>>>,
 }
@@ -113,6 +116,7 @@ impl FilesData {
             cf_contents: clipboard_format("FileContents"),
             cf_effect: clipboard_format("Preferred DropEffect"),
             cf_marker: clipboard_format(crate::clipboard::MARKER),
+            cf_untrusted: clipboard_format("UntrustedDragDrop"),
             fetched: Mutex::new(None),
         }
     }
@@ -124,6 +128,9 @@ impl FilesData {
         } else {
             formats.push(format_etc(self.cf_descriptor, TYMED_HGLOBAL.0));
             formats.push(format_etc(self.cf_contents, TYMED_ISTREAM.0));
+            if self.list.has_internet_files() {
+                formats.push(format_etc(self.cf_untrusted, TYMED_HGLOBAL.0));
+            }
         }
         formats
     }
@@ -153,6 +160,9 @@ impl FilesData {
                     }
                     Error::from(E_FAIL)
                 })?;
+                if let Some(zone) = entry.zone.filter(|z| (3..=4).contains(z)) {
+                    mark_from_internet(&target, zone).map_err(|_| Error::from(E_FAIL))?;
+                }
             }
         }
         let top: Vec<PathBuf> = self
@@ -165,6 +175,13 @@ impl FilesData {
         *fetched = Some(top.clone());
         Ok(top)
     }
+}
+
+/// Give a pasted file the "from the internet" mark its original had (Zone.Identifier).
+fn mark_from_internet(file: &Path, zone: u8) -> std::io::Result<()> {
+    let mut stream = file.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"))
 }
 
 /// `root` joined with the relative path `rel`, only if the result stays inside `root`:
@@ -277,6 +294,10 @@ impl IDataObject_Impl for FilesData_Impl {
         if f.cfFormat == self.cf_marker {
             return hglobal(&[1]);
         }
+        if f.cfFormat == self.cf_untrusted {
+            // URLACTION_SHELL_EXECUTE_HIGHRISK: treat what's made from this as from the internet.
+            return hglobal(&0x1806u32.to_le_bytes());
+        }
         if f.cfFormat == CF_HDROP.0 {
             let paths = self.fetch_all();
             if cfg!(debug_assertions) {
@@ -374,6 +395,10 @@ impl NetStream {
 
 impl ISequentialStream_Impl for NetStream_Impl {
     fn Read(&self, pv: *mut core::ffi::c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+        const STG_E_INVALIDPOINTER: HRESULT = HRESULT(0x8003_0009_u32 as i32);
+        if pv.is_null() {
+            return STG_E_INVALIDPOINTER;
+        }
         let Ok(mut st) = self.state.lock() else { return E_FAIL };
         if !st.started {
             if st.pos != 0 {
@@ -425,12 +450,13 @@ impl ISequentialStream_Impl for NetStream_Impl {
 impl IStream_Impl for NetStream_Impl {
     fn Seek(&self, offset: i64, origin: STREAM_SEEK, new_position: *mut u64) -> Result<()> {
         let mut st = self.state.lock().map_err(|_| Error::from(E_FAIL))?;
-        let target = match origin {
-            STREAM_SEEK_SET => offset,
-            STREAM_SEEK_CUR => st.pos as i64 + offset,
-            STREAM_SEEK_END => self.size as i64 + offset,
+        let base = match origin {
+            STREAM_SEEK_SET => Some(0),
+            STREAM_SEEK_CUR => i64::try_from(st.pos).ok(),
+            STREAM_SEEK_END => i64::try_from(self.size).ok(),
             _ => return Err(STG_E_INVALIDFUNCTION.into()),
         };
+        let target = base.and_then(|b| b.checked_add(offset)).ok_or(Error::from(STG_E_INVALIDFUNCTION))?;
         // The data comes in order over the network: before reading starts any position
         // can be set (it must be back at 0 to read); after that, only "where am I".
         if target < 0 || (st.started && target as u64 != st.pos) {

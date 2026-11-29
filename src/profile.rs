@@ -26,6 +26,13 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(base).join(format!("HomeKVM{}", suffix())))
 }
 
+/// %LOCALAPPDATA%\HomeKVM (or HomeKVM-b): files that stay on this PC, even with a
+/// roaming profile.
+pub fn local_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join(format!("HomeKVM{}", suffix())))
+}
+
 /// Window title: "HomeKVM", or "HomeKVM (b)" for profile b.
 pub fn title() -> String {
     match name() {

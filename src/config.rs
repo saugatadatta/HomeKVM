@@ -109,9 +109,23 @@ fn path() -> Option<PathBuf> {
     Some(crate::profile::data_dir()?.join("config.toml"))
 }
 
+/// config.toml was there but couldn't be read this time (a copy was kept as
+/// config.toml.bad, and the settings started from the defaults).
+static DAMAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn was_damaged() -> bool {
+    DAMAGED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn load() -> Config {
-    let saved: Option<Config> =
-        path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| toml::from_str(&s).ok());
+    let saved: Option<Config> = match path().map(|p| crate::files::read_toml(&p)) {
+        Some(crate::files::Loaded::Read(cfg)) => Some(cfg),
+        Some(crate::files::Loaded::Damaged) => {
+            DAMAGED.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+        _ => None,
+    };
     let mut cfg = match saved {
         Some(cfg) => cfg,
         None => Config {
@@ -128,12 +142,6 @@ pub fn load() -> Config {
 
 pub fn save(cfg: &Config) -> Result<(), String> {
     let p = path().ok_or("APPDATA is not set")?;
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    // Write a temp file first so a crash never leaves a half-written config.
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    crate::files::write_atomic(&p, text.as_bytes())
 }

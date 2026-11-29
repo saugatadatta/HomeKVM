@@ -81,6 +81,11 @@ pub struct FileEntry {
     pub path: String,
     pub size: u64,
     pub dir: bool,
+    /// The file came from the internet (Windows' "Mark of the Web", zone 3 or 4): the
+    /// pasted copy gets the same mark, so Office's Protected View and SmartScreen still
+    /// treat it with care. Versions before 0.11 don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<u8>,
 }
 
 impl FileList {
@@ -123,6 +128,58 @@ impl FileList {
     pub fn is_top_level(entry: &FileEntry) -> bool {
         !entry.path.contains(['\\', '/'])
     }
+
+    /// Some file in the copy came from the internet.
+    pub fn has_internet_files(&self) -> bool {
+        self.entries.iter().any(|e| e.zone.is_some_and(|z| z >= 3))
+    }
+}
+
+/// The internet zone of a file (its Zone.Identifier stream), when it's 3 (internet) or
+/// 4 (restricted).
+pub fn zone_of(path: &Path) -> Option<u8> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let text = std::fs::read(&stream).ok()?;
+    let text = String::from_utf8_lossy(&text[..text.len().min(4096)]).into_owned();
+    let zone: u8 = text.lines().find_map(|l| l.trim().strip_prefix("ZoneId=")).and_then(|z| z.trim().parse().ok())?;
+    (3..=4).contains(&zone).then_some(zone)
+}
+
+/// A Windows DIB (bitmap) that's safe to put on the clipboard: a known header, sane
+/// dimensions, and as many bytes as the header says.
+pub fn dib_ok(bytes: &[u8]) -> bool {
+    let u32_at = |i: usize| bytes.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let i32_at = |i: usize| u32_at(i).map(|v| v as i32);
+    let u16_at = |i: usize| bytes.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let (Some(header), Some(w), Some(h), Some(planes), Some(bits), Some(compression)) =
+        (u32_at(0), i32_at(4), i32_at(8), u16_at(12), u16_at(14), u32_at(16))
+    else {
+        return false;
+    };
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || planes != 1 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+        return false;
+    }
+    if w <= 0 || h == 0 || w > 32_768 || h.unsigned_abs() > 32_768 {
+        return false;
+    }
+    // BI_RGB and BI_BITFIELDS only (what screenshots and image apps put there).
+    let masks = match compression {
+        0 => 0,
+        3 if header == 40 => 12,
+        3 => 0,
+        _ => return false,
+    };
+    let colors = match u32_at(32) {
+        Some(n) if n > 256 => return false,
+        Some(0) | None if bits <= 8 => 1usize << bits,
+        Some(n) => n as usize,
+        None => 0,
+    };
+    let row = (w as usize * bits as usize).div_ceil(32) * 4;
+    let pixels = row.saturating_mul(h.unsigned_abs() as usize);
+    let needed = (header as usize).saturating_add(masks).saturating_add(colors * 4).saturating_add(pixels);
+    needed <= bytes.len()
 }
 
 /// A relative path with `\` between names, each name valid on Windows.
@@ -192,10 +249,24 @@ static SHARE_IMAGES: AtomicBool = AtomicBool::new(true);
 static SHARE_FILES: AtomicBool = AtomicBool::new(true);
 /// Copies up to this many bytes paste as real files; bigger ones as virtual files.
 static REAL_FILE_LIMIT: AtomicU64 = AtomicU64::new(50 * 1024 * 1024);
-/// Files copied on this PC: the offer ID and each entry's real path (None for folders).
-static OFFER: Mutex<Option<(u64, Vec<Option<PathBuf>>)>> = Mutex::new(None);
+/// Files copied on this PC: the offer ID, each entry's real path (None for folders), and
+/// when it was made.
+static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+
+struct Offer {
+    id: u64,
+    paths: Vec<Option<PathBuf>>,
+    made: std::time::Instant,
+}
 /// Clipboard sequence number of the change we made ourselves.
 static OUR_CHANGE: AtomicU32 = AtomicU32::new(0);
+/// Counts copies made on this PC; a folder walk still running for an older copy is
+/// dropped when a newer copy comes.
+static COPY_COUNT: AtomicU64 = AtomicU64::new(0);
+/// A file copy can be fetched by other PCs for this long.
+const OFFER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Walking a copied folder tree stops after this long (it would only offer part of it).
+const WALK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Clipboard sequence number when a copy from another PC was accepted. If the local
 /// "clipboard changed" note for that same state is handled afterwards, it isn't a new
 /// copy made here (two copies of HomeKVM watching one clipboard see the same change).
@@ -222,11 +293,11 @@ pub fn set_options(text: bool, images: bool, files: bool, real_file_limit_mb: u3
 /// the latest copy (last copy wins: older offers can't be fetched).
 pub fn offered_file(offer: u64, index: usize) -> Option<PathBuf> {
     let guard = OFFER.lock().ok()?;
-    let (id, paths) = guard.as_ref()?;
-    if *id != offer {
+    let current = guard.as_ref()?;
+    if current.id != offer || current.made.elapsed() > OFFER_LIFETIME {
         return None;
     }
-    paths.get(index)?.clone()
+    current.paths.get(index)?.clone()
 }
 
 /// A copy arrived from the PC with ID `from`: put it on this PC's clipboard.
@@ -242,13 +313,18 @@ pub fn apply(mut clip: Clip, from: String) {
     }
     // Two file copies crossing on the way (made at almost the same moment): the newer
     // one wins on both PCs, so exactly one PC keeps its files on offer.
-    let ours_is_newer = match (&clip.files, OFFER.lock().ok().and_then(|o| o.as_ref().map(|(id, _)| *id))) {
+    let ours_is_newer = match (&clip.files, OFFER.lock().ok().and_then(|o| o.as_ref().map(|o| o.id))) {
         (Some(theirs), Some(ours)) => ours > theirs.offer,
         _ => false,
     };
     if ours_is_newer {
         dlog!("ignored files from {}: this PC's copy is newer", crate::identity::short(&from));
         return;
+    }
+    // An image that isn't a well-formed bitmap never reaches the clipboard (other apps
+    // would have to make sense of it).
+    if clip.image.as_ref().is_some_and(|i| !dib_ok(i)) {
+        clip.image = None;
     }
     if clip.is_empty() || LAST.swap(clip.fingerprint(), SeqCst) == clip.fingerprint() {
         return;
@@ -361,7 +437,7 @@ unsafe fn on_local_copy(hwnd: HWND) {
     if !open(hwnd) {
         return;
     }
-    let (mut clip, paths) = if is_private() {
+    let (clip, paths) = if is_private() {
         (Clip::default(), Vec::new())
     } else {
         let paths = if files { read_file_paths() } else { Vec::new() };
@@ -373,16 +449,36 @@ unsafe fn on_local_copy(hwnd: HWND) {
         (clip, paths)
     };
     CloseClipboard();
+    let count = COPY_COUNT.fetch_add(1, SeqCst) + 1;
+    if paths.is_empty() {
+        finish_local_copy(clip, None, count);
+        return;
+    }
+    // Walking a big or slow folder tree happens on its own thread, so the clipboard
+    // (and copies from other PCs) never wait for it.
+    std::thread::Builder::new()
+        .name("copied-files".into())
+        .spawn(move || {
+            let offer = list_files(&paths, std::time::Instant::now() + WALK_LIMIT);
+            finish_local_copy(clip, offer, count);
+        })
+        .ok();
+}
+
+/// Share a copy made here once its file list (if any) is ready.
+fn finish_local_copy(mut clip: Clip, mut offer: Option<(FileList, Vec<Option<PathBuf>>)>, count: u64) {
+    if COPY_COUNT.load(SeqCst) != count {
+        return; // a newer copy was made meanwhile
+    }
     // Any new copy here replaces the previous file offer (last copy wins). The same
     // files announced again (some apps set the clipboard several times) keep their offer.
-    let mut offer = if paths.is_empty() { None } else { list_files(&paths) };
     if let Ok(mut current) = OFFER.lock() {
-        if let (Some((list, real)), Some((id, cur_real))) = (offer.as_mut(), current.as_ref()) {
-            if real == cur_real {
-                list.offer = *id;
+        if let (Some((list, real)), Some(cur)) = (offer.as_mut(), current.as_ref()) {
+            if *real == cur.paths {
+                list.offer = cur.id;
             }
         }
-        *current = offer.as_ref().map(|(list, real)| (list.offer, real.clone()));
+        *current = offer.as_ref().map(|(list, real)| Offer { id: list.offer, paths: real.clone(), made: std::time::Instant::now() });
     }
     clip.files = offer.map(|(list, _)| list);
     if !clip.is_empty() && LAST.swap(clip.fingerprint(), SeqCst) != clip.fingerprint() {
@@ -411,7 +507,9 @@ fn describe(clip: &Clip) -> String {
 /// The clipboard must be open.
 unsafe fn is_private() -> bool {
     let format = |name: &str| RegisterClipboardFormatW(wide(name).as_ptr());
-    if IsClipboardFormatAvailable(format("ExcludeClipboardContentFromMonitorProcessing")) != 0 {
+    if IsClipboardFormatAvailable(format("ExcludeClipboardContentFromMonitorProcessing")) != 0
+        || IsClipboardFormatAvailable(format("Clipboard Viewer Ignore")) != 0
+    {
         return true;
     }
     // These hold a DWORD; 0 means "keep this out of clipboard history and the cloud".
@@ -483,24 +581,41 @@ unsafe fn read_file_paths() -> Vec<PathBuf> {
 }
 
 /// Walk the copied files and folders: the list to share, and each entry's real path.
-fn list_files(paths: &[PathBuf]) -> Option<(FileList, Vec<Option<PathBuf>>)> {
-    fn walk(path: &Path, rel: String, entries: &mut Vec<FileEntry>, real: &mut Vec<Option<PathBuf>>) -> Option<()> {
+/// Gives up (nothing is offered) past `deadline`, `MAX_ENTRIES` or a too-long name.
+fn list_files(paths: &[PathBuf], deadline: std::time::Instant) -> Option<(FileList, Vec<Option<PathBuf>>)> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    fn walk(
+        path: &Path,
+        rel: String,
+        entries: &mut Vec<FileEntry>,
+        real: &mut Vec<Option<PathBuf>>,
+        deadline: std::time::Instant,
+    ) -> Option<()> {
         // Paths must fit Windows' 260-character limit for pasted file names.
-        if entries.len() >= MAX_ENTRIES || rel.encode_utf16().count() >= 259 {
+        if entries.len() >= MAX_ENTRIES || rel.encode_utf16().count() >= 259 || std::time::Instant::now() > deadline {
             return None;
         }
         let meta = std::fs::metadata(path).ok()?;
         if meta.is_dir() {
-            entries.push(FileEntry { path: rel.clone(), size: 0, dir: true });
+            entries.push(FileEntry { path: rel.clone(), size: 0, dir: true, zone: None });
             real.push(None);
             let mut children: Vec<_> = std::fs::read_dir(path).ok()?.filter_map(|e| e.ok()).collect();
             children.sort_by_key(|e| e.file_name());
             for child in children {
+                // Links and junctions inside a copied folder point somewhere else (maybe
+                // somewhere private): they aren't followed.
+                let link = std::fs::symlink_metadata(child.path())
+                    .map(|m| m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                    .unwrap_or(true);
+                if link {
+                    continue;
+                }
                 let name = child.file_name().to_string_lossy().into_owned();
-                walk(&child.path(), format!("{rel}\\{name}"), entries, real)?;
+                walk(&child.path(), format!("{rel}\\{name}"), entries, real, deadline)?;
             }
         } else {
-            entries.push(FileEntry { path: rel, size: meta.len(), dir: false });
+            entries.push(FileEntry { path: rel, size: meta.len(), dir: false, zone: zone_of(path) });
             real.push(Some(path.to_path_buf()));
         }
         Some(())
@@ -508,7 +623,7 @@ fn list_files(paths: &[PathBuf]) -> Option<(FileList, Vec<Option<PathBuf>>)> {
     let (mut entries, mut real) = (Vec::new(), Vec::new());
     for p in paths {
         let name = p.file_name()?.to_string_lossy().into_owned();
-        walk(p, name, &mut entries, &mut real)?;
+        walk(p, name, &mut entries, &mut real, deadline)?;
     }
     let offer = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
     Some((FileList { offer, entries }, real))
@@ -535,7 +650,7 @@ unsafe fn write(hwnd: HWND, clip: &Clip, from: String) {
         let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
         put(CF_UNICODETEXT, &bytes);
     }
-    if let Some(image) = &clip.image {
+    if let Some(image) = clip.image.as_ref().filter(|i| dib_ok(i)) {
         put(CF_DIB, image);
     }
     put(RegisterClipboardFormatW(wide(MARKER).as_ptr()), &[1]);
@@ -566,8 +681,43 @@ mod tests {
     fn list(entries: &[(&str, bool)]) -> FileList {
         FileList {
             offer: 1,
-            entries: entries.iter().map(|(p, dir)| FileEntry { path: p.to_string(), size: 0, dir: *dir }).collect(),
+            entries: entries.iter().map(|(p, dir)| FileEntry { path: p.to_string(), size: 0, dir: *dir, zone: None }).collect(),
         }
+    }
+
+    fn dib(header: u32, w: i32, h: i32, bits: u16, compression: u32, extra: usize) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(header.to_le_bytes());
+        b.extend(w.to_le_bytes());
+        b.extend(h.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.extend(bits.to_le_bytes());
+        b.extend(compression.to_le_bytes());
+        b.resize(header as usize, 0);
+        let row = (w.unsigned_abs() as usize * bits as usize).div_ceil(32) * 4;
+        b.resize(header as usize + row * h.unsigned_abs() as usize + extra, 0);
+        b
+    }
+
+    #[test]
+    fn bitmaps_are_checked() {
+        assert!(dib_ok(&dib(40, 4, 4, 32, 0, 0)));
+        assert!(dib_ok(&dib(40, 4, -4, 24, 0, 0)));
+        assert!(dib_ok(&dib(124, 2, 2, 32, 3, 0)));
+        assert!(dib_ok(&dib(40, 2, 2, 32, 3, 12)));
+        assert!(!dib_ok(&dib(40, 2, 2, 32, 3, 0)), "bitfield masks missing");
+        let mut short = dib(40, 4, 4, 32, 0, 0);
+        short.truncate(short.len() - 1);
+        assert!(!dib_ok(&short), "too few pixel bytes");
+        assert!(!dib_ok(&dib(40, 0, 4, 32, 0, 0)), "zero width");
+        assert!(!dib_ok(&dib(40, 100_000, 1, 32, 0, 0)), "huge width");
+        assert!(!dib_ok(&dib(12, 4, 4, 32, 0, 0)), "unknown header");
+        assert!(!dib_ok(&dib(40, 4, 4, 7, 0, 0)), "odd bit count");
+        assert!(!dib_ok(&dib(40, 4, 4, 32, 1, 0)), "compressed");
+        assert!(!dib_ok(&[0u8; 10]));
+        // 8 bits per pixel needs its color table.
+        assert!(!dib_ok(&dib(40, 4, 4, 8, 0, 0)));
+        assert!(dib_ok(&dib(40, 4, 4, 8, 0, 256 * 4)));
     }
 
     #[test]
@@ -612,7 +762,7 @@ mod tests {
 
     #[test]
     fn top_level_uses_both_separators() {
-        let e = |p: &str| FileEntry { path: p.into(), size: 0, dir: false };
+        let e = |p: &str| FileEntry { path: p.into(), size: 0, dir: false, zone: None };
         assert!(FileList::is_top_level(&e("a.txt")));
         assert!(!FileList::is_top_level(&e("a\\b")));
         assert!(!FileList::is_top_level(&e("a/b")));

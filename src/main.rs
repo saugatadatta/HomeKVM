@@ -9,6 +9,7 @@ mod autostart;
 mod clipboard;
 mod config;
 mod devices;
+mod files;
 mod icon;
 mod icon_art;
 mod identity;

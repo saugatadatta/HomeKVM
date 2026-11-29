@@ -243,7 +243,8 @@ impl App {
             tray,
             attached,
             last_scan: Instant::now(),
-            error: None,
+            error: config::was_damaged()
+                .then(|| "The settings couldn't be read, so they started over (a copy is in config.toml.bad).".to_string()),
             fit_frames: 0,
             net,
             view: NetView::default(),

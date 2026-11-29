@@ -1,5 +1,6 @@
 //! The PCs this PC trusts, saved to peers.toml next to the settings.
 
+use crate::files::{self, Loaded};
 use crate::profile;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +14,24 @@ pub struct Paired {
 struct File {
     #[serde(default)]
     peers: Vec<Paired>,
+    /// PCs the user forgot here. Only these are told "this PC doesn't trust you" when
+    /// they still say they trust this PC, so a lost or damaged peers.toml never makes
+    /// the other PCs forget this one.
+    #[serde(default)]
+    forgotten: Vec<String>,
 }
+
+/// What `load` found.
+#[derive(Default)]
+pub struct List {
+    pub paired: Vec<Paired>,
+    pub forgotten: Vec<String>,
+    /// peers.toml was there but couldn't be read (a copy was kept as peers.toml.bad).
+    pub damaged: bool,
+}
+
+/// At most this many forgotten PCs are remembered.
+const MAX_FORGOTTEN: usize = 64;
 
 fn path() -> Option<std::path::PathBuf> {
     Some(profile::data_dir()?.join("peers.toml"))
@@ -33,27 +51,29 @@ pub fn clean_name(name: &str) -> String {
     kept.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect()
 }
 
-pub fn load() -> Vec<Paired> {
-    path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| toml::from_str::<File>(&s).ok())
-        .map(|f| f.peers)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| crate::identity::is_id(&p.id))
-        .map(|p| Paired { name: clean_name(&p.name), ..p })
-        .collect()
+pub fn load() -> List {
+    let Some(p) = path() else { return List::default() };
+    match files::read_toml::<File>(&p) {
+        Loaded::Missing => List::default(),
+        Loaded::Damaged => List { damaged: true, ..List::default() },
+        Loaded::Read(f) => List {
+            paired: f
+                .peers
+                .into_iter()
+                .filter(|p| crate::identity::is_id(&p.id))
+                .map(|p| Paired { name: clean_name(&p.name), ..p })
+                .collect(),
+            forgotten: f.forgotten.into_iter().filter(|id| crate::identity::is_id(id)).take(MAX_FORGOTTEN).collect(),
+            damaged: false,
+        },
+    }
 }
 
-pub fn save(peers: &[Paired]) -> Result<(), String> {
+pub fn save(peers: &[Paired], forgotten: &[String]) -> Result<(), String> {
     let p = path().ok_or("APPDATA is not set")?;
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let text = toml::to_string_pretty(&File { peers: peers.to_vec() }).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    let forgotten = forgotten.iter().rev().take(MAX_FORGOTTEN).rev().cloned().collect();
+    let text = toml::to_string_pretty(&File { peers: peers.to_vec(), forgotten }).map_err(|e| e.to_string())?;
+    files::write_atomic(&p, text.as_bytes())
 }
 
 #[cfg(test)]
