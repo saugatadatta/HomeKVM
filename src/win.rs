@@ -153,11 +153,7 @@ pub fn register_main_window(cc: &eframe::CreationContext<'_>) {
         if let RawWindowHandle::Win32(h) = handle.as_raw() {
             let hwnd = h.hwnd.get();
             MAIN_HWND.store(hwnd, Ordering::SeqCst);
-            // A layered window can be faded in and out as a whole.
-            unsafe {
-                let style = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
-                SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
-            }
+            // Fully opaque: an ordinary window (see set_alpha).
             set_alpha(hwnd, 255);
             // eframe makes its window visible after the first frame it draws, whatever
             // the start settings say. Cloaked, that shows nothing; settle_startup then
@@ -310,12 +306,29 @@ fn move_to(hwnd: isize, (x, y): (i32, i32)) {
     }
 }
 
+/// The window's opacity. It's a layered window (which can be see-through) only while it
+/// fades; fully opaque, it's an ordinary window again. A layered window drawn with OpenGL
+/// shows one empty frame whenever it gains or loses the keyboard focus, which HomeKVM's
+/// keyboard handover does each time the mouse crosses to another PC: white in the light
+/// theme, so the window flashed.
 fn set_alpha(hwnd: isize, alpha: u8) {
     if hwnd == 0 {
         return;
     }
     unsafe {
-        SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
+        let style = GetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE);
+        let layered = style & WS_EX_LAYERED as isize != 0;
+        if alpha == 255 {
+            if layered {
+                SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
+                request_repaint();
+            }
+        } else {
+            if !layered {
+                SetWindowLongPtrW(hwnd as HWND, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
+            }
+            SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
+        }
     }
     ALPHA.store(alpha, Ordering::SeqCst);
 }

@@ -48,6 +48,8 @@ A security release. Update every PC: pairing needs 0.11 on both PCs.
 - Copying a big or slow folder no longer holds up the clipboard.
 - Pushing the mouse against the top or bottom of another PC's screen no longer sends
   messages for nothing.
+- In the light theme, HomeKVM's window no longer flashes white each time the mouse crosses
+  to another PC and back.
 
 ## [0.10.5]
 
