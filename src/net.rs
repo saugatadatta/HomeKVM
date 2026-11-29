@@ -355,6 +355,13 @@ struct Peer {
     untrusted_back: bool,
 }
 
+impl Peer {
+    /// Trusted both ways: may control this PC, share the clipboard and fetch files.
+    fn trusted(&self) -> bool {
+        self.paired && !self.untrusted_back
+    }
+}
+
 struct Link {
     conn: quinn::Connection,
     tx: tokio::sync::mpsc::Sender<Msg>,
@@ -363,6 +370,9 @@ struct Link {
 
 struct Pairing {
     id: String,
+    /// The connection the pairing runs on (`stable_id`): the code comes from it, so if
+    /// that connection ends or is replaced, the pairing ends too.
+    link: usize,
     step: Step,
     /// The other PC started.
     incoming: bool,
@@ -394,6 +404,20 @@ impl Pairing {
 struct Invite {
     commit: tls::Nonce,
     at: Instant,
+    /// The connection it came on.
+    link: usize,
+}
+
+/// Why a pairing was turned down (`Msg::PairReject`).
+mod reject {
+    /// The user cancelled, or it timed out.
+    pub const CANCELLED: u8 = 0;
+    /// Busy pairing with another PC.
+    pub const BUSY: u8 = 1;
+    /// The other PC still has this one as paired: it has to Forget it first.
+    pub const STILL_PAIRED: u8 = 2;
+    /// Not taking pairing requests right now (too many, or one just ended unanswered).
+    pub const NOT_NOW: u8 = 3;
 }
 
 /// After a pairing request ends without pairing, that PC's next request waits this long.
@@ -403,7 +427,25 @@ const MAX_INVITES: usize = 8;
 
 impl Inner {
     fn online(&self, id: &str) -> bool {
-        self.peers.get(id).is_some_and(|p| p.paired && !p.untrusted_back && p.link.is_some())
+        self.peers.get(id).is_some_and(|p| p.trusted() && p.link.is_some())
+    }
+
+    /// Turn down a pairing step from `id`. Versions before 0.11 only know a plain reject.
+    fn reject(&self, id: &str, reason: u8) {
+        let reason = if self.peers.get(id).is_some_and(|p| p.version >= proto::VERSION) { reason } else { reject::CANCELLED };
+        self.send(id, Msg::PairReject { reason });
+    }
+
+    /// The connection with stable ID `link` to `id` ended or was replaced: a pairing or
+    /// a request on it can't go on.
+    fn link_gone(&mut self, id: &str, link: usize) {
+        if self.pairing.as_ref().is_some_and(|p| p.id == id && p.link == link) {
+            self.pairing = None;
+            self.notice = Some(format!("The connection to {} changed while pairing. Try again.", self.name_of(id)));
+        }
+        if self.invites.get(id).is_some_and(|i| i.link == link) {
+            self.invites.remove(id);
+        }
     }
 
     /// Input comes back to this PC; `place` puts the cursor at that edge.
@@ -441,14 +483,17 @@ impl Inner {
         }
     }
 
-    /// The addresses of connected PCs that aren't paired, for the limits.
-    fn unpaired_links(&self) -> Vec<IpAddr> {
-        self.peers
-            .values()
-            .filter(|p| !p.paired)
-            .filter_map(|p| p.link.as_ref())
+    /// A new link from `id` at `ip` (not paired) would go over the limits for PCs that
+    /// aren't paired. A link it already has doesn't count (it would be replaced).
+    fn over_unpaired_limits(&self, id: &str, ip: IpAddr) -> bool {
+        let others: Vec<IpAddr> = self
+            .peers
+            .iter()
+            .filter(|(pid, p)| !p.paired && pid.as_str() != id)
+            .filter_map(|(_, p)| p.link.as_ref())
             .map(|l| l.conn.remote_address().ip())
-            .collect()
+            .collect();
+        others.len() >= MAX_UNPAIRED_LINKS || others.iter().filter(|a| **a == ip).count() >= MAX_UNPAIRED_PER_IP
     }
 
     /// Tell every connected PC this PC's name and sharing.
@@ -477,9 +522,8 @@ impl Inner {
     /// Stop pairing with `id` (if this PC is): tell it, and show `notice`.
     fn cancel_pairing(&mut self, id: &str, notice: Option<String>) {
         if self.pairing.as_ref().is_some_and(|p| p.id == id) {
-            self.send(id, Msg::PairReject);
+            self.reject(id, reject::CANCELLED);
             self.pairing = None;
-            self.quiet.insert(id.to_string(), Instant::now());
             if notice.is_some() {
                 self.notice = notice;
             }
@@ -563,6 +607,7 @@ impl Net {
                             .map(|l| l.conn.remote_address().ip().to_string())
                             .or_else(|| p.addrs.first().map(|a| a.ip().to_string())),
                         wants_to_pair: inner.invites.contains_key(id),
+                        untrusted_back: p.untrusted_back,
                     })
                     .collect(),
                 pairing: inner.pairing.as_ref().map(|p| PairingView {
@@ -882,6 +927,7 @@ fn begin_pairing(inner: &mut Inner, id: &str) {
     if inner.pairing.is_some() {
         return;
     }
+    let Some(link) = inner.peers.get(id).and_then(|p| p.link.as_ref()).map(|l| l.conn.stable_id()) else { return };
     if inner.peers.get(id).is_some_and(|p| (1..proto::VERSION).contains(&p.version)) {
         inner.notice = Some(old_version_notice(&inner.name_of(id)));
         return;
@@ -890,7 +936,9 @@ fn begin_pairing(inner: &mut Inner, id: &str) {
         inner.notice = Some("Couldn't start pairing. Try again.".into());
         return;
     };
-    let (step, incoming) = match inner.invites.remove(id) {
+    // A request that came on an earlier connection can't be answered on this one.
+    let invite = inner.invites.remove(id).filter(|i| i.link == link);
+    let (step, incoming) = match invite {
         Some(invite) => {
             inner.send(id, Msg::PairNonce { nonce: tls::to_hex(&mine) });
             (Step::Answered { commit: invite.commit, nonce: mine }, true)
@@ -902,7 +950,17 @@ fn begin_pairing(inner: &mut Inner, id: &str) {
     };
     inner.quiet.remove(id);
     inner.pairing =
-        Some(Pairing { id: id.to_string(), step, incoming, local_ok: false, remote_ok: false, started: Instant::now() });
+        Some(Pairing { id: id.to_string(), link, step, incoming, local_ok: false, remote_ok: false, started: Instant::now() });
+}
+
+/// The notice for a pairing the other PC turned down.
+fn rejected_notice(name: &str, reason: u8) -> String {
+    match reason {
+        reject::BUSY => format!("{name} is pairing with another PC. Try again in a moment."),
+        reject::STILL_PAIRED => format!("{name} still has this PC as paired. Forget this PC on {name}, then pair again."),
+        reject::NOT_NOW => format!("{name} isn't taking pairing requests right now. Try again in a minute."),
+        _ => format!("{name} cancelled pairing."),
+    }
 }
 
 fn old_version_notice(name: &str) -> String {
@@ -910,15 +968,21 @@ fn old_version_notice(name: &str) -> String {
 }
 
 /// Another PC's first pairing step (its user clicked Pair for this PC).
-fn on_pair_start(net: &Net, inner: &mut Inner, id: &str, commit: &str) {
+fn on_pair_start(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &str, commit: &str) {
     let Some(commit) = tls::from_hex(commit) else { return };
+    let link = conn.stable_id();
     if inner.peers.get(id).is_some_and(|p| p.paired) {
-        inner.send(id, Msg::PairReject);
+        // It lost or forgot this PC, but this PC still trusts it: Forget comes first.
+        inner.reject(id, reject::STILL_PAIRED);
+        inner.notice = Some(format!(
+            "{} wants to pair again, but it's still paired here. Forget it here first, then pair.",
+            inner.name_of(id)
+        ));
         return;
     }
     match inner.pairing.as_ref() {
         Some(p) if p.id == id => {
-            if matches!(p.step, Step::Committed { .. }) && !p.incoming {
+            if matches!(p.step, Step::Committed { .. }) && !p.incoming && p.link == link {
                 // Both users clicked Pair at the same moment: the PC with the larger ID
                 // answers; the other keeps its first step.
                 if net.me.as_str() > id {
@@ -933,16 +997,15 @@ fn on_pair_start(net: &Net, inner: &mut Inner, id: &str, commit: &str) {
                 inner.cancel_pairing(id, Some("Pairing failed. Try again.".into()));
             }
         }
-        // Busy pairing with another PC.
-        Some(_) => inner.send(id, Msg::PairReject),
+        Some(_) => inner.reject(id, reject::BUSY),
         None => {
             let quiet = inner.quiet.get(id).is_some_and(|t| t.elapsed() < QUIET);
             let full = inner.invites.len() >= MAX_INVITES && !inner.invites.contains_key(id);
             if quiet || full {
-                inner.send(id, Msg::PairReject);
+                inner.reject(id, reject::NOT_NOW);
             } else {
                 // Shown in the list and the tray; nothing more until this PC's user clicks Pair.
-                inner.invites.insert(id.to_string(), Invite { commit, at: Instant::now() });
+                inner.invites.insert(id.to_string(), Invite { commit, at: Instant::now(), link });
             }
         }
     }
@@ -951,8 +1014,9 @@ fn on_pair_start(net: &Net, inner: &mut Inner, id: &str, commit: &str) {
 /// The other PC answered this PC's first step with its random value: reveal ours, and
 /// both PCs show the code.
 fn on_pair_nonce(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &str, nonce: &str) {
+    let link = conn.stable_id();
     let mine = match inner.pairing.as_ref() {
-        Some(Pairing { id: pid, step: Step::Committed { nonce }, .. }) if pid == id => *nonce,
+        Some(Pairing { id: pid, step: Step::Committed { nonce }, link: l, .. }) if pid == id && *l == link => *nonce,
         Some(p) if p.id == id => return inner.cancel_pairing(id, Some("Pairing failed. Try again.".into())),
         _ => return,
     };
@@ -970,8 +1034,11 @@ fn on_pair_nonce(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &st
 
 /// The other PC revealed the value it committed to: check it, and show the code.
 fn on_pair_reveal(net: &Net, inner: &mut Inner, conn: &quinn::Connection, id: &str, nonce: &str) {
+    let link = conn.stable_id();
     let (commit, mine) = match inner.pairing.as_ref() {
-        Some(Pairing { id: pid, step: Step::Answered { commit, nonce }, .. }) if pid == id => (*commit, *nonce),
+        Some(Pairing { id: pid, step: Step::Answered { commit, nonce }, link: l, .. }) if pid == id && *l == link => {
+            (*commit, *nonce)
+        }
         Some(p) if p.id == id => return inner.cancel_pairing(id, Some("Pairing failed. Try again.".into())),
         _ => return,
     };
@@ -1002,6 +1069,14 @@ fn spawn_connect(net: Arc<Net>, id: String, addrs: Vec<SocketAddr>) {
                     connected = true;
                     net.lock().connecting.remove(&id);
                     run_link(net.clone(), conn, true).await;
+                    // The link never got as far as pairing (it was turned away, say).
+                    let mut inner = net.lock();
+                    if inner.pending_pair.as_deref() == Some(id.as_str()) {
+                        inner.pending_pair = None;
+                        inner.notice = Some(format!("Couldn't connect to {}. Try again.", inner.name_of(&id)));
+                        drop(inner);
+                        net.publish();
+                    }
                     break;
                 }
                 // Someone else answered at that address: not the PC we wanted.
@@ -1035,23 +1110,22 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
         conn.close(0u32.into(), b"self");
         return;
     }
-    // Limits for PCs that aren't paired: a few links at once, and few from one address.
-    let Some(starting) = Slot::take(&STARTING, MAX_STARTING) else {
-        conn.close(0u32.into(), b"busy");
-        return;
-    };
-    {
-        let inner = net.lock();
-        if !inner.peers.get(&id).is_some_and(|p| p.paired) {
-            let unpaired = inner.unpaired_links();
-            let ip = conn.remote_address().ip();
-            if unpaired.len() >= MAX_UNPAIRED_LINKS || unpaired.iter().filter(|a| **a == ip).count() >= MAX_UNPAIRED_PER_IP {
-                drop(inner);
-                conn.close(0u32.into(), b"busy");
-                return;
-            }
+    // Limits for PCs that aren't paired, coming in: a few links at once, and few from one
+    // address. Paired PCs and PCs this PC dialed (it checked who answered) never wait.
+    let paired_now = net.lock().peers.get(&id).is_some_and(|p| p.paired);
+    let starting = if dialed || paired_now {
+        None
+    } else {
+        let Some(slot) = Slot::take(&STARTING, MAX_STARTING) else {
+            conn.close(0u32.into(), b"busy");
+            return;
+        };
+        if net.lock().over_unpaired_limits(&id, conn.remote_address().ip()) {
+            conn.close(0u32.into(), b"busy");
+            return;
         }
-    }
+        Some(slot)
+    };
 
     // The dialing side opens the control stream (it appears once Hello is written).
     let streams = if dialed {
@@ -1076,10 +1150,17 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
     let link_id = conn.stable_id();
     {
         let mut inner = net.lock();
+        // Checked again now the link is ready: others may have arrived meanwhile.
+        if !dialed && !paired_now && inner.over_unpaired_limits(&id, conn.remote_address().ip()) {
+            drop(inner);
+            writer.abort();
+            conn.close(0u32.into(), b"busy");
+            return;
+        }
         let my_name = inner.name.clone();
         let my_shares = inner.shares;
-        let peer = inner.peers.entry(id.clone()).or_default();
-        if let Some(old) = peer.link.as_ref().map(|l| l.conn.clone()) {
+        let replaced = inner.peers.get(&id).and_then(|p| p.link.as_ref()).map(|l| l.conn.clone());
+        if let Some(old) = replaced {
             // Two links to the same PC (both dialed at once): both sides keep the one
             // dialed by the PC with the smaller ID.
             let dialer = if dialed { &net.me } else { &id };
@@ -1089,8 +1170,10 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
                 conn.close(0u32.into(), b"duplicate");
                 return;
             }
+            inner.link_gone(&id, old.stable_id());
             old.close(0u32.into(), b"duplicate");
         }
+        let peer = inner.peers.entry(id.clone()).or_default();
         // The address that just worked is tried first next time.
         let at = conn.remote_address();
         peer.addrs.retain(|a| *a != at);
@@ -1101,7 +1184,10 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
         let _ = tx.try_send(Msg::Hello { name: my_name, paired, shares: my_shares, v: proto::VERSION });
         dlog!("link up with {} ({})", identity::short(&id), if dialed { "dialed" } else { "incoming" });
 
-        if inner.pending_pair.as_deref() == Some(id.as_str()) {
+        // Pairing starts once this PC knows the other's version (from its Hello), so a
+        // version before 0.11 gets a clear message instead of steps it doesn't know.
+        let version_known = inner.peers.get(&id).is_some_and(|p| p.version != 0);
+        if inner.pending_pair.as_deref() == Some(id.as_str()) && version_known {
             inner.pending_pair = None;
             begin_pairing(&mut inner, &id);
         }
@@ -1109,7 +1195,7 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
     drop(starting);
     net.publish();
 
-    let paired = |net: &Net, id: &str| net.lock().peers.get(id).is_some_and(|p| p.paired);
+    let paired = |net: &Net, id: &str| net.lock().peers.get(id).is_some_and(|p| p.trusted());
 
     // Clipboard copies from that PC arrive on their own streams (paired PCs only).
     let clip_reader = {
@@ -1194,6 +1280,8 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
                 inner.notice = Some(format!("Lost the connection to {} while pairing. Try again.", inner.name_of(&id)));
             }
             inner.invites.remove(&id);
+        } else {
+            inner.link_gone(&id, link_id);
         }
         inner.prune(&id);
     }
@@ -1225,25 +1313,31 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     peer.name = name;
                 }
                 let we_trust = peer.paired;
+                // A paired PC that says it doesn't trust this one (any more). Only an
+                // explicit Unpair ends trust here, so one PC losing its list never spreads.
+                let was_untrusted = peer.untrusted_back;
+                if we_trust {
+                    peer.untrusted_back = !paired;
+                }
+                // The user clicked Pair while connecting: now the version is known.
+                if inner.pending_pair.as_deref() == Some(id) {
+                    inner.pending_pair = None;
+                    begin_pairing(&mut inner, id);
+                    changed = true;
+                }
                 if pairing_with_it && v < proto::VERSION {
                     let notice = old_version_notice(&inner.name_of(id));
                     inner.cancel_pairing(id, Some(notice));
-                    return net.publish();
-                }
-                if we_trust && !paired {
-                    // It doesn't trust this PC (any more). Only an explicit Unpair ends
-                    // trust here, so one PC losing its list never spreads to the others.
-                    let first = !peer.untrusted_back;
-                    peer.untrusted_back = true;
+                    changed = true;
+                } else if we_trust && !paired {
                     inner.release_control_with(id);
-                    if first {
+                    if !was_untrusted {
                         inner.notice = Some(format!(
                             "{} doesn't trust this PC. Forget it here, then pair again.",
                             inner.name_of(id)
                         ));
                     }
                 } else if we_trust && paired {
-                    peer.untrusted_back = false;
                     if renamed {
                         inner.save_paired();
                     }
@@ -1258,10 +1352,10 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
             }
             // An older version asking to pair: it can't do the new steps.
             Msg::PairRequest => {
-                inner.send(id, Msg::PairReject);
-                changed = false;
+                inner.reject(id, reject::CANCELLED);
+                inner.notice = Some(old_version_notice(&inner.name_of(id)));
             }
-            Msg::PairStart { commit } => on_pair_start(net, &mut inner, id, &commit),
+            Msg::PairStart { commit } => on_pair_start(net, &mut inner, conn, id, &commit),
             Msg::PairNonce { nonce } => on_pair_nonce(net, &mut inner, conn, id, &nonce),
             Msg::PairReveal { nonce } => on_pair_reveal(net, &mut inner, conn, id, &nonce),
             // Counts only once this PC shows the code too (the steps arrive in order).
@@ -1271,13 +1365,12 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                 }
                 inner.finish_pairing_if_done();
             }
-            Msg::PairReject if pairing_with_it => {
+            Msg::PairReject { reason } if pairing_with_it => {
                 inner.pairing = None;
-                inner.quiet.insert(id.to_string(), Instant::now());
-                inner.notice = Some(format!("{} cancelled pairing.", inner.name_of(id)));
+                inner.notice = Some(rejected_notice(&inner.name_of(id), reason));
             }
             // It withdrew its request before this PC's user answered.
-            Msg::PairReject if invited => {
+            Msg::PairReject { .. } if invited => {
                 inner.invites.remove(id);
             }
             Msg::Unpair if peer.paired => {
@@ -1300,7 +1393,7 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
 fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
     let mut inner = net.lock();
     // Only trusted PCs may move this PC's mouse or type on it.
-    let trusted = inner.peers.get(id).is_some_and(|p| p.paired);
+    let trusted = inner.peers.get(id).is_some_and(|p| p.trusted());
     let from_controller = trusted && inner.controlled_by.as_deref() == Some(id);
     let to_target = inner.control.as_ref().is_some_and(|c| c.target == id);
     let mut changed = false;
@@ -1389,7 +1482,7 @@ fn share_clip(net: &Arc<Net>, clip: Clip) {
         .lock()
         .peers
         .iter()
-        .filter(|(_, p)| p.paired)
+        .filter(|(_, p)| p.trusted())
         .filter_map(|(id, p)| p.link.as_ref().map(|l| (id.clone(), l.conn.clone())))
         .collect();
     crate::activity::clip_sent(&clip, conns.len());
@@ -1489,7 +1582,7 @@ fn maintain(net: &Arc<Net>, mdns: &ServiceDaemon, port: u16) {
             inner.invites.iter().filter(|(_, i)| i.at.elapsed() > PAIRING_TIMEOUT).map(|(id, _)| id.clone()).collect();
         for id in expired {
             inner.invites.remove(&id);
-            inner.send(&id, Msg::PairReject);
+            inner.reject(&id, reject::CANCELLED);
             inner.quiet.insert(id, Instant::now());
             changed = true;
         }

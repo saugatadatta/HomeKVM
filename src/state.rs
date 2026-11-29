@@ -65,6 +65,8 @@ pub struct PeerView {
     pub addr: Option<String>,
     /// Its user clicked Pair for this PC; this PC's user can click Pair to go on.
     pub wants_to_pair: bool,
+    /// Paired here, but it says it doesn't trust this PC.
+    pub untrusted_back: bool,
 }
 
 /// A pairing waiting for the user to compare codes.

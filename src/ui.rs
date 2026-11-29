@@ -632,6 +632,7 @@ impl App {
     fn peer_row(&mut self, ui: &mut Ui, row: Rect, peer: &PeerView, busy: bool) {
         let p = pal(ui);
         let (dot, status) = match (peer.paired, peer.connected) {
+            (true, _) if peer.untrusted_back => (p.bad, "Doesn't trust this PC · Forget it, then pair".to_string()),
             (true, true) => (p.ok, "Connected".to_string()),
             (true, false) if peer.found => (p.wa, "Paired · reconnecting…".to_string()),
             (true, false) => (p.tx3, "Paired · offline".to_string()),
@@ -977,6 +978,7 @@ mod demo {
             shares: false,
             addr: Some(addr.into()),
             wants_to_pair: false,
+            untrusted_back: false,
         };
         NetView {
             my_id: "7F3A…C21B".into(),

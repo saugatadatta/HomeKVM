@@ -35,8 +35,13 @@ pub enum Msg {
     PairReveal { nonce: String },
     /// The sender's user confirmed the codes match.
     PairAccept,
-    /// The sender's user cancelled (or pairing timed out).
-    PairReject,
+    /// The sender turned the pairing down: its user cancelled or it timed out (0), it's
+    /// busy pairing with another PC (1), it still has the receiver as paired (2), or it
+    /// isn't taking requests right now (3). Sent without `reason` to versions before 0.11.
+    PairReject {
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reason: u8,
+    },
     /// The sender no longer trusts the receiver.
     Unpair,
 
@@ -72,6 +77,10 @@ pub const VERSION: u32 = 2;
 
 fn version_one() -> u32 {
     1
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 /// A side edge of a screen (the whole desktop across all monitors). PCs sit to the left
@@ -220,4 +229,25 @@ pub async fn read(stream: &mut quinn::RecvStream) -> Result<Option<Msg>, String>
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await.map_err(|e| e.to_string())?;
     Ok(serde_json::from_slice(&body).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Msg;
+
+    /// What versions before 0.11 send and expect must still work.
+    #[test]
+    fn older_versions_understand_each_other() {
+        let reject = serde_json::to_string(&Msg::PairReject { reason: 0 }).unwrap();
+        assert_eq!(reject, r#"{"t":"pair_reject"}"#);
+        assert!(matches!(serde_json::from_str::<Msg>(r#"{"t":"pair_reject"}"#), Ok(Msg::PairReject { reason: 0 })));
+        let hello = r#"{"t":"hello","name":"Old PC","paired":true,"shares":false}"#;
+        assert!(matches!(serde_json::from_str::<Msg>(hello), Ok(Msg::Hello { v: 1, .. })));
+        let overflow = r#"{"t":"overflow","dir":1,"y":0.5,"vertical":true}"#;
+        assert!(matches!(serde_json::from_str::<Msg>(overflow), Ok(Msg::Overflow { vertical: true, .. })));
+        let sent = serde_json::to_string(&Msg::Overflow { dir: 1, y: 0.5, vertical: false }).unwrap();
+        assert!(!sent.contains("vertical"));
+        // A message this version doesn't know is skipped, not an error for the link.
+        assert!(serde_json::from_str::<Msg>(r#"{"t":"something_new"}"#).is_err());
+    }
 }
