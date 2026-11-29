@@ -1822,7 +1822,7 @@ dependencies = [
  "eframe",
  "embed-resource",
  "mdns-sd",
- "png 0.17.16",
+ "png 0.18.1",
  "quinn",
  "raw-window-handle",
  "rcgen",

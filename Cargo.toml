@@ -75,7 +75,7 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 # Only for the examples that make the Microsoft Store images (store_assets.rs, icon_png.rs).
-png = "0.17"
+png = "0.18"
 
 [build-dependencies]
 embed-resource = "2.5"
