@@ -132,8 +132,8 @@ contents travel between the user's own paired PCs), privacy policy
 - Encrypted local-network connection, no cloud
 - Runs in the tray, no admin rights needed
 
-**Keywords:** KVM, keyboard mouse sharing, share keyboard, clipboard sharing, multiple PCs,
-software KVM, share mouse. (No other product's name: Store policy 10.1.3 rejects keywords that
+**Keywords:** KVM, keyboard mouse sharing, borderless mouse and keyboard, clipboard sharing,
+multiple PCs, software KVM, share mouse. (No other product's name: Store policy 10.1.3 rejects keywords that
 are titles of apps you don't publish.)
 
 **Copyright:** © 2026 Saugata Datta. **Developed by:** Saugata Datta. **Additional license
