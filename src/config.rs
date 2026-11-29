@@ -158,3 +158,37 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     crate::files::write_atomic(&p, text.as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Layout};
+
+    /// Settings files written by earlier versions (with fields since removed, such as
+    /// Above/Below) still load, and what's saved now reads back the same.
+    #[test]
+    fn settings_files_keep_working() {
+        let old = r#"
+device_name = "Desk PC"
+share_input = true
+clipboard_text = true
+clipboard_images = false
+send_files = true
+real_file_limit_mb = 80
+start_at_login = true
+edge_delay = false
+
+[layout]
+left = ["aa"]
+right = ["bb", "cc"]
+above = ["dd"]
+"#;
+        let cfg: Config = toml::from_str(old).expect("old settings");
+        assert_eq!(cfg.device_name, "Desk PC");
+        assert_eq!(cfg.layout, Layout { left: vec!["aa".into()], right: vec!["bb".into(), "cc".into()] });
+        assert!(!cfg.clipboard_images && cfg.start_at_login && cfg.real_file_limit_mb == 80);
+        let saved = toml::to_string_pretty(&cfg).expect("save");
+        assert_eq!(toml::from_str::<Config>(&saved).expect("read back"), cfg);
+        // A file with only some settings fills in the rest.
+        assert_eq!(toml::from_str::<Config>("edge_delay = true").expect("partial").real_file_limit_mb, 50);
+    }
+}

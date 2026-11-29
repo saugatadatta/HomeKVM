@@ -767,8 +767,9 @@ fn on_discovery(net: &Arc<Net>, event: ServiceEvent) {
             let mut addrs: Vec<SocketAddr> = info
                 .get_addresses()
                 .iter()
-                .filter(|ip| usable(ip))
-                .map(|ip| SocketAddr::new(*ip, port))
+                .map(|ip| ip.to_ip_addr())
+                .filter(usable)
+                .map(|ip| SocketAddr::new(ip, port))
                 .collect();
             addrs.sort_by_key(preference);
             addrs.truncate(4);

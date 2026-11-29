@@ -108,4 +108,21 @@ mod tests {
         assert_eq!(clean_name(&"x".repeat(60_000)).chars().count(), MAX_NAME);
         assert_eq!(clean_name("Büro-PC 😀"), "Büro-PC 😀");
     }
+
+    /// peers.toml from 0.10.x (no `forgotten` list) and from now both load.
+    #[test]
+    fn paired_files_keep_working() {
+        let id = "ab".repeat(32);
+        let old = format!("[[peers]]
+id = \"{id}\"
+name = \"Office PC\"
+");
+        let f: super::File = toml::from_str(&old).expect("0.10 file");
+        assert_eq!(f.peers.len(), 1);
+        assert!(f.forgotten.is_empty());
+        let now = toml::to_string_pretty(&super::File { peers: f.peers.clone(), forgotten: vec![id.clone()] }).expect("save");
+        let back: super::File = toml::from_str(&now).expect("read back");
+        assert_eq!(back.peers[0].name, "Office PC");
+        assert_eq!(back.forgotten, vec![id]);
+    }
 }
