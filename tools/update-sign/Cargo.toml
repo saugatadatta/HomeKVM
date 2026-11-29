@@ -1,0 +1,12 @@
+# The update signing tool (see SIGNING.md and src/main.rs). Its own workspace and lock
+# file, so it builds with nothing but `ring`.
+[package]
+name = "update-sign"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ring = "=0.17.14"
+
+[workspace]

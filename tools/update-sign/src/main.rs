@@ -1,6 +1,8 @@
-//! The release signing key for updates (see SIGNING.md).
+//! The release signing key for updates (see SIGNING.md). A crate of its own, with only
+//! `ring` as a dependency, so none of the app's other dependencies ever run where the
+//! signing key is used.
 //!
-//! - `cargo run --example update_sign -- new-key`: makes a new key pair. Prints the
+//! - `cargo run --manifest-path tools/update-sign/Cargo.toml -- new-key`: makes a new key pair. Prints the
 //!   public key as the Rust array for `UPDATE_KEY` in src/update.rs, and the private key
 //!   (hex) for the UPDATE_SIGNING_KEY secret. Run it on a PC you trust and keep the
 //!   private key nowhere else.
@@ -10,7 +12,7 @@
 //! - `update_sign verify <exe> <version> <signature-file>`: checks a signature with the
 //!   public key built into this copy.
 
-#[path = "../src/update_message.rs"]
+#[path = "../../../src/update_message.rs"]
 mod update_message;
 
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};

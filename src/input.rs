@@ -204,6 +204,10 @@ mod real {
     const WM_WAKE: u32 = WM_APP + 1;
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
     const WTS_SESSION_LOCK: usize = 7;
+    const WTS_SESSION_UNLOCK: usize = 8;
+    /// After control couldn't move (an administrator window has the keyboard), the edge
+    /// rests this long before trying again.
+    const BLOCKED_COOLDOWN: Duration = Duration::from_secs(2);
     const VK_L: u32 = 0x4C;
 
     enum Job {
@@ -422,8 +426,16 @@ mod real {
         let blocked = !front.is_null() && front != overlay && runs_higher(front);
         super::diag::KEYS_BLOCKED.store(blocked, SeqCst);
         // Keys pressed here that are no longer down lost their release (to the lock
-        // screen, say): forget them, or their next release would stay here.
-        HOOKS.with(|h| h.borrow_mut().local_keys.retain(|&vk| GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0));
+        // screen, say): forget them, or their next release would stay here. The same for
+        // the modifiers the shortcuts look at.
+        let held = |vk: u16| GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0;
+        HOOKS.with(|h| {
+            let mut h = h.borrow_mut();
+            h.local_keys.retain(|&vk| held(vk as u16));
+            h.ctrl = held(VK_CONTROL);
+            h.alt = held(VK_MENU);
+            h.win = held(VK_LWIN) || held(VK_RWIN);
+        });
         if !overlay.is_null() {
             if front != overlay {
                 PREVIOUS_FOREGROUND.store(front as usize, SeqCst);
@@ -564,6 +576,16 @@ mod real {
     /// arrives here and is sent on all the same.
     unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_WTSSESSION_CHANGE {
+            if wparam == WTS_SESSION_UNLOCK || wparam == WTS_SESSION_LOCK {
+                // The keys used to lock were released where the hook can't see them.
+                HOOKS.with(|h| {
+                    if let Ok(mut h) = h.try_borrow_mut() {
+                        h.ctrl = false;
+                        h.alt = false;
+                        h.win = false;
+                    }
+                });
+            }
             if wparam == WTS_SESSION_LOCK && CAPTURED.load(SeqCst) {
                 send(Local::Release);
             }
@@ -662,6 +684,15 @@ mod real {
             };
             let delay = if EDGE_DELAY.load(SeqCst) { Duration::from_millis(200) } else { Duration::ZERO };
             if now - since >= delay {
+                // An administrator window has the keyboard: control can't move (the keys
+                // would stay here), so don't start switching at all; try again later.
+                let front = unsafe { GetForegroundWindow() };
+                if !front.is_null() && unsafe { runs_higher(front) } {
+                    super::diag::KEYS_BLOCKED.store(true, SeqCst);
+                    self.edge_since = None;
+                    self.cooldown = Some(now + BLOCKED_COOLDOWN);
+                    return;
+                }
                 // The position down that edge, 0..1.
                 let along = (pt.y - t) as f32 / (h - 1) as f32;
                 send(Local::EdgePush { edge, y: along.clamp(0.0, 1.0) });
@@ -712,10 +743,13 @@ mod real {
                 return false;
             }
             if captured {
-                if down {
-                    // Pressed again while control is elsewhere: this press goes there.
+                // A key held down here since before control moved: its auto-repeat is
+                // swallowed, and its release stays here, so it never sticks on this PC.
+                if h.local_keys.contains(&vk) {
+                    if down {
+                        return true;
+                    }
                     h.local_keys.remove(&vk);
-                } else if h.local_keys.remove(&vk) {
                     return false;
                 }
                 send(Local::Key { vk: vk as u16, sc: k.scanCode as u16, ext: k.flags & LLKHF_EXTENDED != 0, down });

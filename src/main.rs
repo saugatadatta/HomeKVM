@@ -33,16 +33,22 @@ use std::sync::Arc;
 /// Two columns side by side; the height fits the content (ui.rs).
 pub const WINDOW_WIDTH: f32 = 860.0;
 
-/// Windows loads DLLs that HomeKVM asks for by name only from its own System32 folder,
-/// never from the folder the exe sits in (often Downloads, where anything can be
-/// dropped) or the current folder. The exe's own imports get the same rule from the
-/// linker (build.rs).
+/// No DLL is ever loaded from the folder the exe sits in (often Downloads, where
+/// anything can be dropped) or the current folder:
+/// - the exe's own imports come only from System32 (the linker flag in build.rs);
+/// - the current folder is taken out of the search;
+/// - the one DLL loaded by name later, OpenGL for the window, is loaded now from
+///   System32 by its full path, so the later load by name gets this one.
+///
+/// (A process-wide "System32 only" rule would also apply to graphics drivers, which load
+/// helper DLLs from their own folders, and could break the window on some PCs.)
 fn harden_dll_loading() {
-    use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     let empty = [0u16];
+    let opengl: Vec<u16> = "opengl32.dll".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         SetDllDirectoryW(empty.as_ptr());
-        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        LoadLibraryExW(opengl.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
 }
 

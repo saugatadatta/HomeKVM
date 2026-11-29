@@ -109,19 +109,29 @@ fn path() -> Option<PathBuf> {
     Some(crate::profile::data_dir()?.join("config.toml"))
 }
 
-/// config.toml was there but couldn't be read this time (a copy was kept as
-/// config.toml.bad, and the settings started from the defaults).
-static DAMAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What went wrong reading config.toml at start, to tell the user.
+static PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// config.toml couldn't be opened at start: it isn't written over this time.
+static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn was_damaged() -> bool {
-    DAMAGED.load(std::sync::atomic::Ordering::SeqCst)
+pub fn load_problem() -> Option<String> {
+    PROBLEM.get().cloned()
 }
 
 pub fn load() -> Config {
+    use crate::files::Loaded;
     let saved: Option<Config> = match path().map(|p| crate::files::read_toml(&p)) {
-        Some(crate::files::Loaded::Read(cfg)) => Some(cfg),
-        Some(crate::files::Loaded::Damaged) => {
-            DAMAGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Some(Loaded::Read(cfg)) => Some(cfg),
+        Some(Loaded::Damaged { kept }) => {
+            let copy = kept.map(|k| format!(" (a copy is in {})", k.display())).unwrap_or_default();
+            let _ = PROBLEM.set(format!("The settings couldn't be read, so they started over{copy}."));
+            None
+        }
+        Some(Loaded::Unreadable) => {
+            READ_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = PROBLEM.set(
+                "The settings couldn't be opened (another program may be using them). Restart HomeKVM; changes made now aren't saved.".into(),
+            );
             None
         }
         _ => None,
@@ -141,6 +151,9 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) -> Result<(), String> {
+    if READ_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err("the settings file couldn't be opened at start, so it isn't written over".into());
+    }
     let p = path().ok_or("APPDATA is not set")?;
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     crate::files::write_atomic(&p, text.as_bytes())

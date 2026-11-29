@@ -3,10 +3,12 @@
 # - A version tag (v0.5.0, v0.6.0, ...): the exe is also published as a GitHub Release.
 # This is the build with keyboard and mouse sharing.
 #
-# Three jobs, so the build never shares a machine with a write token or a secret:
+# Separate jobs, so the build never shares a machine with a write token or a secret:
 # - build: compiles, lints and tests. Read-only, no secrets, no saved credentials.
+# - sign-tool: builds the small update signing tool (tools/update-sign, only `ring` as a
+#   dependency) on its own, so none of the app's other dependencies can touch it.
 # - release (tags only): checks, code-signs (SignPath), signs the update, attests and
-#   publishes the files the build job made. It compiles nothing.
+#   publishes the files the other jobs made. It compiles nothing.
 # - store (tags only, once set up): submits the Store package.
 # Actions are pinned to exact commits; Dependabot proposes updates (dependabot.yml).
 name: Build
@@ -59,9 +61,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build
-        run: |
-          cargo build --release --locked
-          cargo build --release --locked --example update_sign
+        run: cargo build --release --locked
 
       - name: Version
         id: version
@@ -99,13 +99,11 @@ jobs:
           path: target/release/HomeKVM.exe
           retention-days: 30
 
-      - name: Upload the release tools
+      - name: Upload the Store images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: tools-${{ github.sha }}
-          path: |
-            target/release/examples/update_sign.exe
-            target/store-assets
+          name: store-assets-${{ github.sha }}
+          path: target/store-assets
           retention-days: 30
 
       - name: Upload the Store package
@@ -115,8 +113,30 @@ jobs:
           path: store-out/*.msixupload
           retention-days: 30
 
+  sign-tool:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal
+          rustup default ${{ env.RUST_VERSION }}
+
+      - name: Build the update signing tool
+        run: cargo build --release --locked --manifest-path tools/update-sign/Cargo.toml
+
+      - name: Upload it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: update-sign-${{ github.sha }}
+          path: tools/update-sign/target/release/update-sign.exe
+          retention-days: 30
+
   release:
-    needs: build
+    needs: [build, sign-tool]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     # Add required reviewers to this environment in the repository settings to approve
@@ -162,11 +182,17 @@ jobs:
           name: HomeKVM-${{ github.sha }}
           path: build
 
-      - name: Download the release tools
+      - name: Download the Store images
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: tools-${{ github.sha }}
-          path: tools-out
+          name: store-assets-${{ github.sha }}
+          path: store-assets
+
+      - name: Download the update signing tool
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: update-sign-${{ github.sha }}
+          path: update-sign
 
       # Code signing through SignPath Foundation (see SIGNING.md), once the repository
       # variable SIGNPATH_ORGANIZATION_ID is set; until then releases are published
@@ -206,7 +232,7 @@ jobs:
           # The code-signed exe when signing ran, otherwise the unsigned build.
           $exe = if (Test-Path signed/HomeKVM.exe) { "signed/HomeKVM.exe" } else { "build/HomeKVM.exe" }
           Copy-Item $exe release/HomeKVM.exe
-          $tool = Get-ChildItem tools-out -Recurse -Filter update_sign.exe | Select-Object -First 1
+          $tool = Get-Item update-sign/update-sign.exe
           $sig = & $tool.FullName sign release/HomeKVM.exe $env:VERSION
           if ($LASTEXITCODE -ne 0) { throw "Couldn't sign the update (is the UPDATE_SIGNING_KEY secret set?)" }
           Set-Content release/HomeKVM.exe.sig $sig -NoNewline
@@ -237,9 +263,7 @@ jobs:
           PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
           PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
           VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          $assets = Get-ChildItem tools-out -Recurse -Directory -Filter store-assets | Select-Object -First 1
-          ./tools/make-msix.ps1 -Exe release/HomeKVM.exe -Assets $assets.FullName -Version $env:VERSION -Out store-release
+        run: ./tools/make-msix.ps1 -Exe release/HomeKVM.exe -Assets store-assets -Version $env:VERSION -Out store-release
 
       - name: Upload the Store package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

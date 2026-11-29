@@ -266,7 +266,7 @@ static COPY_COUNT: AtomicU64 = AtomicU64::new(0);
 /// A file copy can be fetched by other PCs for this long.
 const OFFER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Walking a copied folder tree stops after this long (it would only offer part of it).
-const WALK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const WALK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Clipboard sequence number when a copy from another PC was accepted. If the local
 /// "clipboard changed" note for that same state is handled afterwards, it isn't a new
 /// copy made here (two copies of HomeKVM watching one clipboard see the same change).
@@ -292,11 +292,13 @@ pub fn set_options(text: bool, images: bool, files: bool, real_file_limit_mb: u3
 /// The real path of an entry in the current file copy on this PC, if `offer` is still
 /// the latest copy (last copy wins: older offers can't be fetched).
 pub fn offered_file(offer: u64, index: usize) -> Option<PathBuf> {
-    let guard = OFFER.lock().ok()?;
-    let current = guard.as_ref()?;
+    let mut guard = OFFER.lock().ok()?;
+    let current = guard.as_mut()?;
     if current.id != offer || current.made.elapsed() > OFFER_LIFETIME {
         return None;
     }
+    // A paste in progress keeps the copy available (the hour counts from the last fetch).
+    current.made = std::time::Instant::now();
     current.paths.get(index)?.clone()
 }
 
@@ -332,9 +334,11 @@ pub fn apply(mut clip: Clip, from: String) {
     dlog!("applying copy from {}: {}", crate::identity::short(&from), describe(&clip));
     crate::activity::clip_got(&clip);
     APPLIED_AT.store(unsafe { GetClipboardSequenceNumber() }, SeqCst);
-    // Another PC's copy is now the latest: files copied here can no longer be pasted.
+    // Another PC's copy is now the latest: files copied here can no longer be pasted, and
+    // a folder still being listed here for an older copy is dropped.
     if let Ok(mut offer) = OFFER.lock() {
         *offer = None;
+        COPY_COUNT.fetch_add(1, SeqCst);
     }
     if let Ok(mut q) = INCOMING.lock() {
         q.push_back((clip, from));
@@ -449,7 +453,10 @@ unsafe fn on_local_copy(hwnd: HWND) {
         (clip, paths)
     };
     CloseClipboard();
-    let count = COPY_COUNT.fetch_add(1, SeqCst) + 1;
+    let count = match OFFER.lock() {
+        Ok(_guard) => COPY_COUNT.fetch_add(1, SeqCst) + 1,
+        Err(_) => return,
+    };
     if paths.is_empty() {
         finish_local_copy(clip, None, count);
         return;
@@ -460,6 +467,11 @@ unsafe fn on_local_copy(hwnd: HWND) {
         .name("copied-files".into())
         .spawn(move || {
             let offer = list_files(&paths, std::time::Instant::now() + WALK_LIMIT);
+            if offer.is_none() {
+                crate::activity::file_failed(
+                    "not shared: the copy is too big or slow to list, or has names other PCs can't take",
+                );
+            }
             finish_local_copy(clip, offer, count);
         })
         .ok();
@@ -467,19 +479,21 @@ unsafe fn on_local_copy(hwnd: HWND) {
 
 /// Share a copy made here once its file list (if any) is ready.
 fn finish_local_copy(mut clip: Clip, mut offer: Option<(FileList, Vec<Option<PathBuf>>)>, count: u64) {
+    // Everything below happens under the offer lock, so a newer copy (made here or
+    // arriving from another PC, both of which count up COPY_COUNT under this lock) can't
+    // slip in between the check and the sending.
+    let Ok(mut current) = OFFER.lock() else { return };
     if COPY_COUNT.load(SeqCst) != count {
         return; // a newer copy was made meanwhile
     }
     // Any new copy here replaces the previous file offer (last copy wins). The same
     // files announced again (some apps set the clipboard several times) keep their offer.
-    if let Ok(mut current) = OFFER.lock() {
-        if let (Some((list, real)), Some(cur)) = (offer.as_mut(), current.as_ref()) {
-            if *real == cur.paths {
-                list.offer = cur.id;
-            }
+    if let (Some((list, real)), Some(cur)) = (offer.as_mut(), current.as_ref()) {
+        if *real == cur.paths {
+            list.offer = cur.id;
         }
-        *current = offer.as_ref().map(|(list, real)| Offer { id: list.offer, paths: real.clone(), made: std::time::Instant::now() });
     }
+    *current = offer.as_ref().map(|(list, real)| Offer { id: list.offer, paths: real.clone(), made: std::time::Instant::now() });
     clip.files = offer.map(|(list, _)| list);
     if !clip.is_empty() && LAST.swap(clip.fingerprint(), SeqCst) != clip.fingerprint() {
         dlog!("sharing a copy made here: {}", describe(&clip));
@@ -583,8 +597,7 @@ unsafe fn read_file_paths() -> Vec<PathBuf> {
 /// Walk the copied files and folders: the list to share, and each entry's real path.
 /// Gives up (nothing is offered) past `deadline`, `MAX_ENTRIES` or a too-long name.
 fn list_files(paths: &[PathBuf], deadline: std::time::Instant) -> Option<(FileList, Vec<Option<PathBuf>>)> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
     fn walk(
         path: &Path,
         rel: String,
@@ -605,9 +618,9 @@ fn list_files(paths: &[PathBuf], deadline: std::time::Instant) -> Option<(FileLi
             for child in children {
                 // Links and junctions inside a copied folder point somewhere else (maybe
                 // somewhere private): they aren't followed.
-                let link = std::fs::symlink_metadata(child.path())
-                    .map(|m| m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-                    .unwrap_or(true);
+                // (Only symbolic links and junctions: OneDrive files and folders are
+                // reparse points too, and are copied as usual.)
+                let link = std::fs::symlink_metadata(child.path()).map(|m| m.file_type().is_symlink()).unwrap_or(true);
                 if link {
                     continue;
                 }
@@ -626,7 +639,10 @@ fn list_files(paths: &[PathBuf], deadline: std::time::Instant) -> Option<(FileLi
         walk(p, name, &mut entries, &mut real, deadline)?;
     }
     let offer = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
-    Some((FileList { offer, entries }, real))
+    let list = FileList { offer, entries };
+    // Offer only what the other PCs will accept (the same check they run).
+    list.check().ok()?;
+    Some((list, real))
 }
 
 /// Replace this PC's clipboard with a copy from another PC.

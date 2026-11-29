@@ -1,5 +1,5 @@
 //! What an update signature covers, and the key that checks it. Shared by the updater
-//! (update.rs) and the release workflow's signing tool (examples/update_sign.rs), so
+//! (update.rs) and the release workflow's signing tool (tools/update-sign), so
 //! they can't disagree.
 
 /// The public half of the release signing key (Ed25519). The release workflow signs

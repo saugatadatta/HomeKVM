@@ -111,7 +111,8 @@ version and the exe's SHA-256, by the key whose public half is built into the ap
 anyone without that key, even with access to the GitHub account, is refused.
 
 Set up once (and again only if the key is ever lost or exposed):
-1. On a PC you trust, run `cargo run --example update_sign -- new-key`. It prints the
+1. On a PC you trust, run
+   `cargo run --release --manifest-path tools/update-sign/Cargo.toml -- new-key`. It prints the
    public key as a Rust array and the private key as hex.
 2. Put the array into `UPDATE_KEY` in `src/update_message.rs` and commit it. Until then
    the app refuses every update, and the release workflow refuses to publish.
@@ -121,7 +122,12 @@ Set up once (and again only if the key is ever lost or exposed):
 
 The release workflow signs with the secret, checks the signature against the key built
 into the very exe it publishes, and uploads `HomeKVM.exe.sig` with the release. To check a
-download yourself: `cargo run --example update_sign -- verify HomeKVM.exe <version> HomeKVM.exe.sig`.
+download yourself:
+`cargo run --release --manifest-path tools/update-sign/Cargo.toml -- verify HomeKVM.exe <version> HomeKVM.exe.sig`.
+
+The tool is a crate of its own (`tools/update-sign`, with only `ring` as a dependency), and
+the release workflow builds it in a job of its own, so none of the app's other
+dependencies ever run near the signing key.
 
 A new key means older versions (which have the old public key) can't update to releases
 signed with it; they need a manual download once.

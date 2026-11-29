@@ -312,6 +312,8 @@ struct Inner {
     quiet: HashMap<String, Instant>,
     /// PCs the user forgot here (saved in peers.toml): only they are told so.
     forgotten: Vec<String>,
+    /// peers.toml couldn't be opened at start: it isn't written over this time.
+    peers_read_only: bool,
     connecting: HashSet<String>,
     notice: Option<String>,
     /// mDNS full name -> peer ID, to handle "service removed".
@@ -508,6 +510,9 @@ impl Inner {
     }
 
     fn save_paired(&self) {
+        if self.peers_read_only {
+            return;
+        }
         let list: Vec<Paired> = self
             .peers
             .iter()
@@ -662,12 +667,9 @@ async fn run(
         inner.peers.insert(p.id, Peer { name: p.name, paired: true, ..Default::default() });
     }
     inner.forgotten = saved.forgotten;
-    if saved.damaged {
-        inner.notice = Some(
-            "The list of paired PCs couldn't be read, so this PC starts with none (a copy is in peers.toml.bad). \
-             The other PCs still trust this one: pair again, or put the copy back."
-                .into(),
-        );
+    inner.peers_read_only = saved.read_only;
+    if saved.problem.is_some() {
+        inner.notice = saved.problem;
     }
     let net = Arc::new(Net {
         me: me.id.clone(),

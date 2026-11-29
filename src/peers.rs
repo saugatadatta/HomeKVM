@@ -26,8 +26,10 @@ struct File {
 pub struct List {
     pub paired: Vec<Paired>,
     pub forgotten: Vec<String>,
-    /// peers.toml was there but couldn't be read (a copy was kept as peers.toml.bad).
-    pub damaged: bool,
+    /// Something went wrong reading peers.toml: what to tell the user.
+    pub problem: Option<String>,
+    /// peers.toml couldn't be opened: it mustn't be written over this time.
+    pub read_only: bool,
 }
 
 /// At most this many forgotten PCs are remembered.
@@ -55,7 +57,23 @@ pub fn load() -> List {
     let Some(p) = path() else { return List::default() };
     match files::read_toml::<File>(&p) {
         Loaded::Missing => List::default(),
-        Loaded::Damaged => List { damaged: true, ..List::default() },
+        Loaded::Damaged { kept } => List {
+            problem: Some(format!(
+                "The list of paired PCs couldn't be read, so this PC starts with none{}. \
+                 The other PCs still trust this one: pair again, or put the copy back.",
+                kept.map(|k| format!(" (a copy is in {})", k.display())).unwrap_or_default()
+            )),
+            ..List::default()
+        },
+        Loaded::Unreadable => List {
+            problem: Some(
+                "The list of paired PCs couldn't be opened (another program may be using it). \
+                 Restart HomeKVM; until then nothing is changed in it."
+                    .into(),
+            ),
+            read_only: true,
+            ..List::default()
+        },
         Loaded::Read(f) => List {
             paired: f
                 .peers
@@ -64,7 +82,8 @@ pub fn load() -> List {
                 .map(|p| Paired { name: clean_name(&p.name), ..p })
                 .collect(),
             forgotten: f.forgotten.into_iter().filter(|id| crate::identity::is_id(id)).take(MAX_FORGOTTEN).collect(),
-            damaged: false,
+            problem: None,
+            read_only: false,
         },
     }
 }

@@ -42,8 +42,9 @@ pub fn load_or_create() -> Result<Identity, String> {
 
     let (cert, key) = match (read(&cert_path)?, read(&key_path)?) {
         (Some(cert), Some(protected)) => (cert, unprotect(&protected)?),
-        // Nothing here yet: move the files of a version before 0.11, or make new ones.
-        (None, None) => match old_identity()? {
+        // Nothing here yet (or only half of it: saving stopped between the two files, so
+        // it was never used): move the files of a version before 0.11, or make new ones.
+        _ => match old_identity()? {
             Some((cert, key)) => {
                 save(&dir, &cert, &key)?;
                 if let Some(old) = profile::data_dir() {
@@ -59,9 +60,6 @@ pub fn load_or_create() -> Result<Identity, String> {
                 (cert, key)
             }
         },
-        // Only one of the two: never replace an identity that may still be paired;
-        // HomeKVM can't connect until this is sorted out.
-        _ => return Err(format!("this PC's identity in {} is incomplete", dir.display())),
     };
     Ok(Identity { id: fingerprint(&cert), cert: CertificateDer::from(cert), key })
 }
@@ -79,7 +77,8 @@ fn old_identity() -> Result<Option<Pair>, String> {
     }
 }
 
-/// Key first, then certificate, each written whole.
+/// Key first, then certificate, each written whole. Until the certificate is there the
+/// identity counts as missing, and it's only used (and paired) once both are.
 fn save(dir: &Path, cert: &[u8], key: &[u8]) -> Result<(), String> {
     files::write_atomic(&dir.join(KEY), &protect(key)?)?;
     files::write_atomic(&dir.join(CERT), cert)
