@@ -78,7 +78,7 @@ windows-sys = { version = "0.59", features = [
 png = "0.17"
 
 [build-dependencies]
-embed-resource = "2.5"
+embed-resource = "3.0"
 
 # Small release exe: optimize for size, link-time optimization, no debug symbols.
 [profile.release]
