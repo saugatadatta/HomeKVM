@@ -94,7 +94,8 @@ END
     );
     let rc_path = out.join("homekvm.rc");
     std::fs::write(&rc_path, rc).expect("write resource script");
-    embed_resource::compile(&rc_path, embed_resource::NONE);
+    // The manifest, icon and version details must be in the exe: stop the build if not.
+    embed_resource::compile(&rc_path, embed_resource::NONE).manifest_required().expect("compile resources");
 
     // The exe's own DLL imports load only from System32, never from the folder the exe
     // sits in (often Downloads). Microsoft's linker only (the release builds).

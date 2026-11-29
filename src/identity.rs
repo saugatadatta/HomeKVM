@@ -55,7 +55,7 @@ pub fn load_or_create() -> Result<Identity, String> {
             }
             None => {
                 let made = rcgen::generate_simple_self_signed(vec!["homekvm".to_string()]).map_err(|e| e.to_string())?;
-                let (cert, key) = (made.cert.der().to_vec(), made.key_pair.serialize_der());
+                let (cert, key) = (made.cert.der().to_vec(), made.signing_key.serialize_der());
                 save(&dir, &cert, &key)?;
                 (cert, key)
             }
