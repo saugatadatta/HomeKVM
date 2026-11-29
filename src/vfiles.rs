@@ -139,8 +139,11 @@ impl FilesData {
             return Ok(paths.clone());
         }
         let root = cache_root().ok_or(Error::from(E_FAIL))?.join(self.list.offer.to_string());
+        // The list was checked when it arrived; check again here, so nothing can ever
+        // be written outside this copy's folder in the cache.
+        self.list.check().map_err(|_| Error::from(E_FAIL))?;
         for (index, entry) in self.list.entries.iter().enumerate() {
-            let target = root.join(&entry.path);
+            let target = inside(&root, &entry.path).ok_or(Error::from(E_FAIL))?;
             if entry.dir {
                 std::fs::create_dir_all(&target).map_err(|_| Error::from(E_FAIL))?;
             } else {
@@ -152,11 +155,28 @@ impl FilesData {
                 })?;
             }
         }
-        let top: Vec<PathBuf> =
-            self.list.entries.iter().filter(|e| !e.path.contains('\\')).map(|e| root.join(&e.path)).collect();
+        let top: Vec<PathBuf> = self
+            .list
+            .entries
+            .iter()
+            .filter(|e| FileList::is_top_level(e))
+            .filter_map(|e| inside(&root, &e.path))
+            .collect();
         *fetched = Some(top.clone());
         Ok(top)
     }
+}
+
+/// `root` joined with the relative path `rel`, only if the result stays inside `root`:
+/// every part must be a plain name (no drive, root, `.` or `..`).
+fn inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let rel = Path::new(rel);
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let joined = root.join(rel);
+    joined.starts_with(root).then_some(joined)
 }
 
 /// Fetch one file from the PC that copied it into `target`.
@@ -219,7 +239,12 @@ fn drop_files(paths: &[PathBuf]) -> Vec<u8> {
 }
 
 /// FILEGROUPDESCRIPTORW: a count, then one FILEDESCRIPTORW per file or folder.
+/// The names were checked when the list arrived (`FileList::check`), so each one is a
+/// plain relative path that fits in `cFileName` without being cut.
 fn descriptors(list: &FileList) -> Vec<u8> {
+    if list.check().is_err() {
+        return 0u32.to_le_bytes().to_vec();
+    }
     let mut out = (list.entries.len() as u32).to_le_bytes().to_vec();
     for entry in &list.entries {
         let mut fd = FILEDESCRIPTORW::default();
@@ -450,5 +475,20 @@ impl IStream_Impl for NetStream_Impl {
 
     fn Clone(&self) -> Result<IStream> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inside;
+    use std::path::Path;
+
+    #[test]
+    fn inside_keeps_paths_in_the_folder() {
+        let root = Path::new("C:\\cache\\1");
+        assert_eq!(inside(root, "a\\b.txt"), Some(root.join("a\\b.txt")));
+        for bad in ["..\\x", "a\\..\\..\\x", "C:\\x", "\\x", "\\\\host\\share\\x", "."] {
+            assert_eq!(inside(root, bad), None, "{bad:?}");
+        }
     }
 }

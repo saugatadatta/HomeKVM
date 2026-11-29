@@ -85,8 +85,85 @@ pub struct FileEntry {
 
 impl FileList {
     pub fn total(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        self.entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.size))
     }
+
+    /// A list from another PC is accepted only if every entry is a plain relative name
+    /// inside the copy: no drive, no `..`, no network path, nothing Windows treats
+    /// specially, and every folder listed before what's inside it. One bad entry
+    /// rejects the whole list.
+    pub fn check(&self) -> Result<(), String> {
+        if self.entries.is_empty() || self.entries.len() > MAX_ENTRIES {
+            return Err("bad number of entries".into());
+        }
+        let mut folders = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in &self.entries {
+            check_relative_path(&entry.path)?;
+            if entry.dir && entry.size != 0 {
+                return Err("a folder with a size".into());
+            }
+            let key = entry.path.to_lowercase();
+            if !seen.insert(key.clone()) {
+                return Err("the same name twice".into());
+            }
+            if let Some((parent, _)) = key.rsplit_once('\\') {
+                if !folders.contains(parent) {
+                    return Err("an entry before its folder".into());
+                }
+            }
+            if entry.dir {
+                folders.insert(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries at the top of the copy (no folder above them).
+    pub fn is_top_level(entry: &FileEntry) -> bool {
+        !entry.path.contains(['\\', '/'])
+    }
+}
+
+/// A relative path with `\` between names, each name valid on Windows.
+pub fn check_relative_path(path: &str) -> Result<(), String> {
+    // The same limit the sending side uses: pasted names must fit Windows' 260 characters.
+    if path.is_empty() || path.encode_utf16().count() >= 259 {
+        return Err("bad name length".into());
+    }
+    if path.contains('/') {
+        return Err("a / in a name".into());
+    }
+    for part in path.split('\\') {
+        check_name(part)?;
+    }
+    Ok(())
+}
+
+/// One file or folder name: what Explorer itself would accept.
+fn check_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("an empty or dot name".into());
+    }
+    if name.encode_utf16().count() > 255 {
+        return Err("a name too long".into());
+    }
+    if name.chars().any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')) {
+        return Err("a character Windows doesn't allow in names".into());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("a name ending in a dot or space".into());
+    }
+    // CON, NUL, COM1 and so on are devices, with or without an extension.
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')));
+    if reserved {
+        return Err("a device name".into());
+    }
+    Ok(())
 }
 
 impl Clip {
@@ -484,4 +561,72 @@ unsafe fn put(format: u32, bytes: &[u8]) {
     GlobalUnlock(mem);
     // The clipboard owns the memory from here.
     SetClipboardData(format, mem);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(entries: &[(&str, bool)]) -> FileList {
+        FileList {
+            offer: 1,
+            entries: entries.iter().map(|(p, dir)| FileEntry { path: p.to_string(), size: 0, dir: *dir }).collect(),
+        }
+    }
+
+    #[test]
+    fn plain_names_pass() {
+        assert!(list(&[("a.txt", false)]).check().is_ok());
+        assert!(list(&[("Photos", true), ("Photos\\2026", true), ("Photos\\2026\\beach.jpg", false)]).check().is_ok());
+        assert!(list(&[("con trail.txt", false), ("COM10", false), ("über.txt", false)]).check().is_ok());
+    }
+
+    #[test]
+    fn names_that_leave_the_copy_fail() {
+        for bad in [
+            "..", ".", "..\\a", "a\\..\\b", "C:\\x", "C:x", "\\x", "\\\\host\\share", "a/b", "../a", "/a",
+            "a\\", "a\\\\b", "",
+        ] {
+            assert!(check_relative_path(bad).is_err(), "{bad:?} should fail");
+        }
+    }
+
+    #[test]
+    fn names_windows_treats_specially_fail() {
+        for bad in ["CON", "con.txt", "NUL.tar.gz", "COM1", "lpt9.doc", "COM¹", "CONOUT$", "a.", "a ", "a:b", "a*b", "a\u{1}b"] {
+            assert!(check_relative_path(bad).is_err(), "{bad:?} should fail");
+        }
+        assert!(check_relative_path(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn list_structure_is_checked() {
+        // A file inside a folder that wasn't listed first.
+        assert!(list(&[("a\\b.txt", false)]).check().is_err());
+        assert!(list(&[("a\\b.txt", false), ("a", true)]).check().is_err());
+        // A file can't be a folder for what follows.
+        assert!(list(&[("a", false), ("a\\b.txt", false)]).check().is_err());
+        // The same name twice, in any case.
+        assert!(list(&[("a.txt", false), ("A.TXT", false)]).check().is_err());
+        assert!(list(&[]).check().is_err());
+        let mut sized = list(&[("a", true)]);
+        sized.entries[0].size = 5;
+        assert!(sized.check().is_err());
+    }
+
+    #[test]
+    fn top_level_uses_both_separators() {
+        let e = |p: &str| FileEntry { path: p.into(), size: 0, dir: false };
+        assert!(FileList::is_top_level(&e("a.txt")));
+        assert!(!FileList::is_top_level(&e("a\\b")));
+        assert!(!FileList::is_top_level(&e("a/b")));
+    }
+
+    #[test]
+    fn total_does_not_overflow() {
+        let mut l = list(&[("a", false), ("b", false)]);
+        l.entries[0].size = u64::MAX;
+        l.entries[1].size = 10;
+        assert_eq!(l.total(), u64::MAX);
+    }
 }

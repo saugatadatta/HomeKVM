@@ -122,6 +122,9 @@ pub async fn read_clip(stream: &mut quinn::RecvStream) -> Result<Clip, String> {
     if header.text as usize > MAX_TEXT || header.image as usize > MAX_IMAGE {
         return Err("copy too large".into());
     }
+    if let Some(files) = &header.files {
+        files.check().map_err(|e| format!("file list rejected: {e}"))?;
+    }
     let mut text = vec![0u8; header.text as usize];
     stream.read_exact(&mut text).await.map_err(|e| e.to_string())?;
     let mut image = vec![0u8; header.image as usize];
