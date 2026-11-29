@@ -111,18 +111,39 @@ pub fn signal_running_instance() {
 /// Open the window whenever another copy of HomeKVM is started.
 pub fn listen_for_show_requests() {
     let name = wide(&format!("{SHOW_EVENT}{}", crate::profile::suffix()));
-    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if event.is_null() {
-        return;
-    }
-    let event = event as isize;
     std::thread::Builder::new()
         .name("show-requests".into())
-        .spawn(move || loop {
-            if unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } != WAIT_OBJECT_0 {
-                break;
+        .spawn(move || {
+            // This copy holds the single-instance lock, so the event shouldn't exist yet.
+            // Right after an update the previous version may still hold it for a moment;
+            // if it's still there after that, another program made it (possibly one that
+            // never resets it), and this copy doesn't listen.
+            let mut event = 0isize;
+            for _ in 0..40 {
+                let made = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+                if made.is_null() {
+                    return;
+                }
+                if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                    event = made as isize;
+                    break;
+                }
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(made);
+                }
+                std::thread::sleep(Duration::from_millis(500));
             }
-            show_main_window();
+            if event == 0 {
+                return;
+            }
+            loop {
+                if unsafe { WaitForSingleObject(event as HANDLE, INFINITE) } != WAIT_OBJECT_0 {
+                    break;
+                }
+                show_main_window();
+                // At most a couple of opens a second, whatever signals the event.
+                std::thread::sleep(Duration::from_millis(500));
+            }
         })
         .ok();
 }

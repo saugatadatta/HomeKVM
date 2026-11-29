@@ -190,7 +190,7 @@ async fn fetch_file(conn: quinn::Connection, offer: u64, index: u32, listed: u64
 /// Another PC is pasting files copied here: stream the requested file from disk.
 async fn serve_file(net: Arc<Net>, id: String, mut send: quinn::SendStream, mut recv: quinn::RecvStream) {
     use tokio::io::AsyncReadExt;
-    if !net.lock().peers.get(&id).is_some_and(|p| p.paired) {
+    if net.shared.paused() || !net.lock().peers.get(&id).is_some_and(|p| p.paired) {
         let _ = recv.stop(0u32.into());
         let _ = send.reset(0u32.into());
         return;
@@ -407,6 +407,16 @@ impl Inner {
         if let Some(c) = self.control.take() {
             self.send(&c.target, Msg::Leave);
             input::release(place);
+        }
+    }
+
+    /// `id` is no longer trusted: end any control between it and this PC right away.
+    fn release_control_with(&mut self, id: &str) {
+        if self.control.as_ref().is_some_and(|c| c.target == id) {
+            self.stop_control(None);
+        }
+        if self.controlled_by.as_deref() == Some(id) {
+            self.end_controlled();
         }
     }
 
@@ -814,6 +824,7 @@ fn on_command(net: &Arc<Net>, cmd: Cmd) {
         }
         Cmd::Forget(id) => {
             let mut inner = net.lock();
+            inner.release_control_with(&id);
             inner.send(&id, Msg::Unpair);
             if let Some(peer) = inner.peers.get_mut(&id) {
                 peer.paired = false;
@@ -1094,7 +1105,7 @@ async fn run_link(net: Arc<Net>, conn: quinn::Connection, dialed: bool) {
                 }
                 let result = within(CLIP_TIMEOUT, proto::read_clip(&mut stream)).await;
                 match result {
-                    Ok(clip) if paired(&net, &id) => {
+                    Ok(clip) if paired(&net, &id) && !net.shared.paused() => {
                         dlog!(
                             "clipboard from {}: text {}, image {} bytes, {} files",
                             identity::short(&id),
@@ -1205,6 +1216,7 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                 if we_trust && !paired {
                     // The other PC forgot us; trust has to be mutual.
                     peer.paired = false;
+                    inner.release_control_with(id);
                     inner.notice =
                         Some(format!("{} no longer trusts this PC. Pair again to reconnect.", inner.name_of(id)));
                     inner.save_paired();
@@ -1241,6 +1253,7 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
             }
             Msg::Unpair if peer.paired => {
                 peer.paired = false;
+                inner.release_control_with(id);
                 inner.notice = Some(format!("{} removed this PC. Pair again to reconnect.", inner.name_of(id)));
                 inner.save_paired();
             }
@@ -1259,7 +1272,7 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
     let mut inner = net.lock();
     // Only trusted PCs may move this PC's mouse or type on it.
     let trusted = inner.peers.get(id).is_some_and(|p| p.paired);
-    let from_controller = inner.controlled_by.as_deref() == Some(id);
+    let from_controller = trusted && inner.controlled_by.as_deref() == Some(id);
     let to_target = inner.control.as_ref().is_some_and(|c| c.target == id);
     let mut changed = false;
 
@@ -1339,6 +1352,10 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
 
 /// A copy made on this PC: send it to every connected paired PC. Last copy wins.
 fn share_clip(net: &Arc<Net>, clip: Clip) {
+    // Paused: nothing is shared, the clipboard and files included.
+    if net.shared.paused() {
+        return;
+    }
     let conns: Vec<(String, quinn::Connection)> = net
         .lock()
         .peers
@@ -1397,9 +1414,16 @@ fn on_local(net: &Arc<Net>, event: Local) {
                 changed = true;
             }
         }
+        // Ctrl+Alt+Home, "Bring mouse back here", Pause, locking this PC: the keyboard and
+        // mouse come back here, whichever way they went.
         Local::Release => {
             if target.is_some() {
                 inner.stop_control(None);
+                changed = true;
+            }
+            if let Some(id) = inner.controlled_by.clone() {
+                inner.send(&id, Msg::TakeOver);
+                inner.end_controlled();
                 changed = true;
             }
         }

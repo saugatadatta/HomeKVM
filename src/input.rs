@@ -162,7 +162,7 @@ mod real {
     use super::{send, Local, TX};
     use crate::proto::Edge;
     use std::cell::RefCell;
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -180,12 +180,14 @@ mod real {
         KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-        MOUSEINPUT, VK_CONTROL, VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_MBUTTON, VK_MENU, VK_RBUTTON,
-        VK_RCONTROL, VK_RMENU, VK_XBUTTON1, VK_XBUTTON2,
+        MOUSEINPUT, VK_CONTROL, VK_DELETE, VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_MBUTTON, VK_MENU,
+        VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RWIN, VK_XBUTTON1, VK_XBUTTON2,
     };
+    use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, SetForegroundWindow, WM_KEYUP, WM_SYSKEYUP,
+        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, WM_KEYUP,
+        WM_SYSKEYUP,
         GetSystemMetrics, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetLayeredWindowAttributes,
         SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
         HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG,
@@ -196,10 +198,22 @@ mod real {
         WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
-    const WM_INSTALL: u32 = WM_APP + 1;
-    const WM_UNINSTALL: u32 = WM_APP + 2;
-    const WM_CAPTURE: u32 = WM_APP + 3;
-    const WM_RELEASE: u32 = WM_APP + 4;
+    /// "Look at the queue": the hook thread's only own message. What to do comes from
+    /// `QUEUE`, which only HomeKVM itself fills, so a message posted by another program
+    /// changes nothing.
+    const WM_WAKE: u32 = WM_APP + 1;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+    const WTS_SESSION_LOCK: usize = 7;
+    const VK_L: u32 = 0x4C;
+
+    enum Job {
+        /// Install or remove the hooks as needed (sharing on, or being controlled).
+        Hooks,
+        Capture,
+        Release(usize, isize),
+    }
+
+    static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 
     /// Ignore the top and bottom few pixels of an edge, so corner buttons stay usable.
     const CORNER: i32 = 6;
@@ -211,8 +225,12 @@ mod real {
     static ENABLED: AtomicBool = AtomicBool::new(false);
     /// This PC's input goes to another PC right now.
     static CAPTURED: AtomicBool = AtomicBool::new(false);
-    /// Another PC controls this one right now.
+    /// Another PC controls this one right now: the first local input takes it back
+    /// (cleared when that's reported).
     static CONTROLLED: AtomicBool = AtomicBool::new(false);
+    /// Another PC controls this one right now (stays set until control ends). The hooks
+    /// are installed then even with sharing off, so local input can always take it back.
+    static BEING_CONTROLLED: AtomicBool = AtomicBool::new(false);
     static EDGE_DELAY: AtomicBool = AtomicBool::new(false);
     /// The window that had the keyboard before control moved away; it gets it back.
     static PREVIOUS_FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -230,15 +248,13 @@ mod real {
         if let Ok(id) = id_rx.recv() {
             HOOK_THREAD.store(id, SeqCst);
         }
-        if ENABLED.load(SeqCst) {
-            post(WM_INSTALL, 0, 0);
-        }
+        post(Job::Hooks);
     }
 
     /// Install or remove the hooks ("Share my keyboard and mouse").
     pub fn set_enabled(on: bool) {
         if ENABLED.swap(on, SeqCst) != on {
-            post(if on { WM_INSTALL } else { WM_UNINSTALL }, 0, 0);
+            post(Job::Hooks);
         }
     }
 
@@ -249,7 +265,7 @@ mod real {
     /// Controller: send this PC's input to another PC from now on.
     pub fn capture() {
         CAPTURED.store(true, SeqCst);
-        post(WM_CAPTURE, 0, 0);
+        post(Job::Capture);
     }
 
     /// Controller: input stays here again. With `place`, the cursor appears at that edge.
@@ -260,19 +276,23 @@ mod real {
             Some((Edge::Right, y)) => (2, y),
             None => (0, 0.0),
         };
-        post(WM_RELEASE, side, (y.clamp(0.0, 1.0) * 1_000_000.0) as isize);
+        post(Job::Release(side, (y.clamp(0.0, 1.0) * 1_000_000.0) as isize));
     }
 
     /// Target: another PC controls this one (real local input then takes it back).
     pub fn set_controlled(on: bool) {
         CONTROLLED.store(on, SeqCst);
+        if BEING_CONTROLLED.swap(on, SeqCst) != on {
+            post(Job::Hooks);
+        }
     }
 
-    fn post(msg: u32, wparam: usize, lparam: isize) {
+    fn post(job: Job) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
         let id = HOOK_THREAD.load(SeqCst);
         if id != 0 {
             unsafe {
-                PostThreadMessageW(id, msg, wparam, lparam);
+                PostThreadMessageW(id, WM_WAKE, 0, 0);
             }
         }
     }
@@ -308,6 +328,7 @@ mod real {
         cooldown: Option<Instant>,
         ctrl: bool,
         alt: bool,
+        win: bool,
         /// Keys pressed here before control moved away; their release must reach this PC.
         local_keys: HashSet<u32>,
     }
@@ -324,18 +345,33 @@ mod real {
             let _ = id_tx.send(GetCurrentThreadId());
             let overlay = create_overlay() as usize;
             HOOKS.with(|h| h.borrow_mut().overlay = overlay);
+            if overlay != 0 {
+                // Locking this PC (Win+L) while control is elsewhere brings it back, so no
+                // key stays held down on the other PC.
+                WTSRegisterSessionNotification(overlay as HWND, NOTIFY_FOR_THIS_SESSION);
+            }
 
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                match msg.message {
-                    WM_INSTALL => install(),
-                    WM_UNINSTALL => uninstall(),
-                    WM_CAPTURE => park(),
-                    WM_RELEASE => unpark(msg.wParam, msg.lParam),
-                    _ => {
-                        TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                if msg.message == WM_WAKE && msg.hwnd.is_null() {
+                    loop {
+                        let job = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        match job {
+                            Some(Job::Hooks) => {
+                                if ENABLED.load(SeqCst) || BEING_CONTROLLED.load(SeqCst) {
+                                    install();
+                                } else {
+                                    uninstall();
+                                }
+                            }
+                            Some(Job::Capture) => park(),
+                            Some(Job::Release(side, y)) => unpark(side, y),
+                            None => break,
+                        }
                     }
+                    continue;
                 }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
     }
@@ -385,12 +421,26 @@ mod real {
         let front = GetForegroundWindow();
         let blocked = !front.is_null() && front != overlay && runs_higher(front);
         super::diag::KEYS_BLOCKED.store(blocked, SeqCst);
+        // Keys pressed here that are no longer down lost their release (to the lock
+        // screen, say): forget them, or their next release would stay here.
+        HOOKS.with(|h| h.borrow_mut().local_keys.retain(|&vk| GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0));
         if !overlay.is_null() {
             if front != overlay {
                 PREVIOUS_FOREGROUND.store(front as usize, SeqCst);
             }
             SetWindowPos(overlay, HWND_TOPMOST, cx - 32, cy - 32, 64, 64, SWP_SHOWWINDOW);
             take_keyboard(overlay, front);
+        }
+        if blocked && GetForegroundWindow() != overlay {
+            // An administrator window kept the keyboard: what's typed now would go to it,
+            // here, instead of to the other PC. Don't move control (Diagnostics says why).
+            if !overlay.is_null() {
+                ShowWindow(overlay, SW_HIDE);
+            }
+            PREVIOUS_FOREGROUND.store(0, SeqCst);
+            CAPTURED.store(false, SeqCst);
+            send(Local::Release);
+            return;
         }
         SetCursorPos(cx, cy);
     }
@@ -399,7 +449,9 @@ mod real {
     /// that while its thread shares input with the one in front (`AttachThreadInput`).
     unsafe fn take_keyboard(hwnd: HWND, front: HWND) {
         let me = GetCurrentThreadId();
-        let other = if front.is_null() { 0 } else { GetWindowThreadProcessId(front, std::ptr::null_mut()) };
+        // Never tie this thread to a window that doesn't respond: it would stall here.
+        let usable = !front.is_null() && IsHungAppWindow(front) == 0;
+        let other = if usable { GetWindowThreadProcessId(front, std::ptr::null_mut()) } else { 0 };
         let attached = other != 0 && other != me && AttachThreadInput(me, other, 1) != 0;
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
@@ -511,6 +563,12 @@ mod real {
     /// the keyboard: the hook normally takes every key first, and any key it misses
     /// arrives here and is sent on all the same.
     unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_WTSSESSION_CHANGE {
+            if wparam == WTS_SESSION_LOCK && CAPTURED.load(SeqCst) {
+                send(Local::Release);
+            }
+            return 0;
+        }
         let key = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP);
         if key && CAPTURED.load(SeqCst) {
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -567,7 +625,9 @@ mod real {
             }
             return true;
         }
-        if msg == WM_MOUSEMOVE {
+        // Edges lead to other PCs only while this PC shares its keyboard and mouse (the
+        // hooks may be on just so local input can take back control).
+        if msg == WM_MOUSEMOVE && ENABLED.load(SeqCst) {
             HOOKS.with(|h| h.borrow_mut().check_edge(info.pt));
         }
         false
@@ -635,14 +695,27 @@ mod real {
             if [VK_MENU, VK_LMENU, VK_RMENU].iter().any(|&a| a as u32 == vk) {
                 h.alt = down;
             }
+            if [VK_LWIN, VK_RWIN].iter().any(|&w| w as u32 == vk) {
+                h.win = down;
+            }
             let captured = CAPTURED.load(SeqCst);
             // Ctrl+Alt+Home: always bring the mouse back.
             if down && vk == VK_HOME as u32 && h.ctrl && h.alt {
                 send(Local::Release);
                 return captured;
             }
+            // Ctrl+Alt+Del and Win+L act on this PC whatever HomeKVM does, and their key
+            // releases never reach it: bring control back, so the other PC lets go of the
+            // keys it holds down.
+            if captured && down && ((vk == VK_DELETE as u32 && h.ctrl && h.alt) || (vk == VK_L && h.win)) {
+                send(Local::Release);
+                return false;
+            }
             if captured {
-                if !down && h.local_keys.remove(&vk) {
+                if down {
+                    // Pressed again while control is elsewhere: this press goes there.
+                    h.local_keys.remove(&vk);
+                } else if h.local_keys.remove(&vk) {
                     return false;
                 }
                 send(Local::Key { vk: vk as u16, sc: k.scanCode as u16, ext: k.flags & LLKHF_EXTENDED != 0, down });
@@ -677,6 +750,8 @@ mod real {
 
     /// The cursor arrives at `edge`, at `along` (0..1) along that edge.
     pub fn inject_enter(edge: Edge, along: f32) {
+        // Arriving again without leaving first: let go of what the last visit held down.
+        inject_release_all();
         let (l, t, w, h) = desktop();
         let along = along.clamp(0.0, 1.0) as f64;
         let x = match edge {
