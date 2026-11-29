@@ -2,6 +2,13 @@
 # - Every push to main: the exe is kept as a run artifact for 30 days.
 # - A version tag (v0.5.0, v0.6.0, ...): the exe is also published as a GitHub Release.
 # This is the build with keyboard and mouse sharing.
+#
+# Three jobs, so the build never shares a machine with a write token or a secret:
+# - build: compiles, lints and tests. Read-only, no secrets, no saved credentials.
+# - release (tags only): checks, code-signs (SignPath), signs the update, attests and
+#   publishes the files the build job made. It compiles nothing.
+# - store (tags only, once set up): submits the Store package.
+# Actions are pinned to exact commits; Dependabot proposes updates (dependabot.yml).
 name: Build
 
 on:
@@ -13,29 +20,55 @@ on:
 permissions:
   contents: read
 
+env:
+  # The Rust version every build uses. Change it on purpose, in a commit.
+  RUST_VERSION: "1.100.0"
+
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
-    permissions:
-      # Publishing a release needs write access; plain builds only read.
-      contents: write
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        run: |
+          rustup toolchain install ${{ env.RUST_VERSION }} --profile minimal --component clippy
+          rustup default ${{ env.RUST_VERSION }}
 
+      # Branch builds reuse a cache. Release builds start clean, so nothing an earlier
+      # run left in a cache can reach a release.
       - name: Cache build
-        uses: actions/cache@v6
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: windows-${{ hashFiles('Cargo.lock') }}
+          key: windows-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
 
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --example update_sign
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Check the exe's manifest
         shell: pwsh
@@ -44,21 +77,104 @@ jobs:
           if (-not $text.Contains('asInvoker')) { throw "The application manifest is missing from HomeKVM.exe" }
           "Application manifest embedded."
 
+      - name: Make the Store images
+        run: cargo run --release --locked --example store_assets -- target/store-assets
+
+      # Every build makes the Store package (from the unsigned exe), so problems show up
+      # early. Releases make it again from the signed exe.
+      - name: Build the Microsoft Store package
+        shell: pwsh
+        env:
+          IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./tools/make-msix.ps1 -Exe target/release/HomeKVM.exe -Assets target/store-assets -Version $env:VERSION
+
       - name: Upload HomeKVM.exe
         id: upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: HomeKVM-${{ github.sha }}
           path: target/release/HomeKVM.exe
           retention-days: 30
 
-      # Code signing through SignPath Foundation (see SIGNING.md). Release tags only, and
-      # only once the repository variable SIGNPATH_ORGANIZATION_ID is set; until then
-      # releases are published unsigned. Each request waits for approval on SignPath.
+      - name: Upload the release tools
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tools-${{ github.sha }}
+          path: |
+            target/release/examples/update_sign.exe
+            target/store-assets
+          retention-days: 30
+
+      - name: Upload the Store package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: HomeKVM-store-${{ github.sha }}
+          path: store-out/*.msixupload
+          retention-days: 30
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    # Add required reviewers to this environment in the repository settings to approve
+    # each release by hand.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches the app version and the changelog
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml version $version" }
+          # Every version records its changes in CHANGELOG.md; the release notes show them.
+          $lines = Get-Content CHANGELOG.md
+          $start = [array]::IndexOf($lines, "## [$version]")
+          if ($start -lt 0) { throw "CHANGELOG.md has no section for $version. Add one before tagging." }
+          $end = $start + 1
+          while ($end -lt $lines.Count -and -not $lines[$end].StartsWith("## [")) { $end++ }
+          if ($end -le $start + 1) { throw "The CHANGELOG.md section for $version is empty." }
+          $notes = @("## What's new in $version") + $lines[($start + 1)..($end - 1)] + @("", "---", "") + (Get-Content .github/release-notes.md)
+          $notes | Set-Content release-notes-full.md
+
+      - name: Check the update key is in place
+        shell: pwsh
+        run: |
+          if (Select-String -Path src/update_message.rs -SimpleMatch 'UPDATE_KEY: [u8; 32] = [0; 32];') {
+            throw "src/update_message.rs still has no update key: this build would refuse every update. See SIGNING.md."
+          }
+
+      - name: Download the build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: HomeKVM-${{ github.sha }}
+          path: build
+
+      - name: Download the release tools
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: tools-${{ github.sha }}
+          path: tools-out
+
+      # Code signing through SignPath Foundation (see SIGNING.md), once the repository
+      # variable SIGNPATH_ORGANIZATION_ID is set; until then releases are published
+      # unsigned. Each request waits for approval on SignPath.
       - name: Sign with SignPath
         id: sign
-        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v2
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -66,7 +182,7 @@ jobs:
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
           # Empty uses the project's default artifact configuration.
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600
           output-artifact-directory: signed
@@ -79,87 +195,79 @@ jobs:
           if ($sig.Status -ne 'Valid') { throw "Signature is $($sig.Status)" }
           "Signed by: $($sig.SignerCertificate.Subject)"
 
-      - name: Check the tag matches the app version and the changelog
-        if: startsWith(github.ref, 'refs/tags/v')
+      # The app installs an update only with a valid signature from this key (SIGNING.md).
+      - name: Sign the update
         shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$version" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match Cargo.toml version $version" }
-          # Every version records its changes in CHANGELOG.md; the release notes show them.
-          $lines = Get-Content CHANGELOG.md
-          $start = [array]::IndexOf($lines, "## [$version]")
-          if ($start -lt 0) { throw "CHANGELOG.md has no section for $version. Add one before tagging." }
-          $end = $start + 1
-          while ($end -lt $lines.Count -and -not $lines[$end].StartsWith("## [")) { $end++ }
-          if ($end -le $start + 1) { throw "The CHANGELOG.md section for $version is empty." }
-          $notes = @("## What's new in $version") + $lines[($start + 1)..($end - 1)] + @("", "---", "") + (Get-Content .github/release-notes.md)
-          $notes | Set-Content release-notes-full.md
+          New-Item -ItemType Directory release | Out-Null
+          # The code-signed exe when signing ran, otherwise the unsigned build.
+          $exe = if (Test-Path signed/HomeKVM.exe) { "signed/HomeKVM.exe" } else { "build/HomeKVM.exe" }
+          Copy-Item $exe release/HomeKVM.exe
+          $tool = Get-ChildItem tools-out -Recurse -Filter update_sign.exe | Select-Object -First 1
+          $sig = & $tool.FullName sign release/HomeKVM.exe $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't sign the update (is the UPDATE_SIGNING_KEY secret set?)" }
+          Set-Content release/HomeKVM.exe.sig $sig -NoNewline
+          # Check it with the key built into this very version.
+          & $tool.FullName verify release/HomeKVM.exe $env:VERSION release/HomeKVM.exe.sig
+          if ($LASTEXITCODE -ne 0) { throw "The update signature doesn't match the key built into HomeKVM" }
+          # For people checking the download by hand.
+          (Get-FileHash release/HomeKVM.exe -Algorithm SHA256).Hash.ToLower() | Set-Content release/HomeKVM.exe.sha256 -NoNewline
+
+      - name: Attest where the exe came from
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: release/HomeKVM.exe
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          # The signed exe when signing ran, otherwise the unsigned build.
-          $exe = if (Test-Path signed/HomeKVM.exe) { "signed/HomeKVM.exe" } else { "target/release/HomeKVM.exe" }
-          # The app's updater checks downloads against this.
-          (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() | Set-Content HomeKVM.exe.sha256 -NoNewline
-          gh release create "${{ github.ref_name }}" $exe HomeKVM.exe.sha256 `
-            --title "HomeKVM ${{ github.ref_name }}" `
-            --notes-file release-notes-full.md
+          gh release create $env:TAG release/HomeKVM.exe release/HomeKVM.exe.sha256 release/HomeKVM.exe.sig `
+            --repo $env:GITHUB_REPOSITORY --title "HomeKVM $env:TAG" --notes-file release-notes-full.md
 
-      # ---- Microsoft Store (see STORE.md) ----------------------------------------------
-      # Every build makes the Store package, so problems show up early. Until the
-      # repository variables from Partner Center exist, it uses placeholder identity values.
       - name: Build the Microsoft Store package
         shell: pwsh
         env:
           IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
           PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
           PUBLISHER_DISPLAY_NAME: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          $layout = "target/msix"
-          Remove-Item $layout, store-out -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory $layout, store-out | Out-Null
-          cargo run --release --locked --example store_assets -- "$layout/Assets"
-          if ($LASTEXITCODE -ne 0) { throw "Couldn't make the Store images" }
-          # The signed exe when signing ran, otherwise the unsigned build.
-          $exe = if (Test-Path signed/HomeKVM.exe) { "signed/HomeKVM.exe" } else { "target/release/HomeKVM.exe" }
-          Copy-Item $exe "$layout/HomeKVM.exe"
-          $value = { param($v, $fallback) if ([string]::IsNullOrWhiteSpace($v)) { $fallback } else { $v } }
-          $manifest = (Get-Content packaging/AppxManifest.xml -Raw).
-            Replace('{VERSION}', "$version.0").
-            Replace('{IDENTITY_NAME}', (& $value $env:IDENTITY_NAME 'HomeKVM.Placeholder')).
-            Replace('{PUBLISHER}', (& $value $env:PUBLISHER 'CN=HomeKVMPlaceholder')).
-            Replace('{PUBLISHER_DISPLAY_NAME}', (& $value $env:PUBLISHER_DISPLAY_NAME 'Saugata Datta'))
-          Set-Content "$layout/AppxManifest.xml" $manifest -Encoding utf8
-          $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
-            Sort-Object FullName -Descending | Select-Object -First 1
-          & $makeappx.FullName pack /d $layout /p "store-out/HomeKVM-$version.msix" /o
-          if ($LASTEXITCODE -ne 0) { throw "makeappx couldn't build the package" }
-          # Partner Center takes an .msixupload: a zip holding the .msix.
-          Compress-Archive "store-out/HomeKVM-$version.msix" "store-out/HomeKVM-$version.zip" -Force
-          Move-Item "store-out/HomeKVM-$version.zip" "store-out/HomeKVM-$version.msixupload" -Force
-          Remove-Item "store-out/HomeKVM-$version.msix"
-          "Store package: store-out/HomeKVM-$version.msixupload"
+          $assets = Get-ChildItem tools-out -Recurse -Directory -Filter store-assets | Select-Object -First 1
+          ./tools/make-msix.ps1 -Exe release/HomeKVM.exe -Assets $assets.FullName -Version $env:VERSION -Out store-release
 
       - name: Upload the Store package
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: HomeKVM-store-${{ github.sha }}
-          path: store-out/*.msixupload
+          name: HomeKVM-store-release-${{ github.sha }}
+          path: store-release/*.msixupload
           retention-days: 30
 
-      # Submitting needs the one-time Partner Center setup in STORE.md; skipped until the
-      # repository variable MSSTORE_PRODUCT_ID exists.
+  # Submitting needs the one-time Partner Center setup in STORE.md; skipped until the
+  # repository variable MSSTORE_PRODUCT_ID exists.
+  store:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v') && vars.MSSTORE_PRODUCT_ID != ''
+    runs-on: windows-latest
+    environment: store
+    permissions:
+      contents: read
+    steps:
+      - name: Download the Store package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: HomeKVM-store-release-${{ github.sha }}
+          path: store-out
+
       - name: Set up the Microsoft Store CLI
-        if: startsWith(github.ref, 'refs/tags/v') && vars.MSSTORE_PRODUCT_ID != ''
-        uses: microsoft/microsoft-store-apppublisher@v1.4
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
 
       - name: Submit to the Microsoft Store
-        if: startsWith(github.ref, 'refs/tags/v') && vars.MSSTORE_PRODUCT_ID != ''
         shell: pwsh
         env:
           TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
