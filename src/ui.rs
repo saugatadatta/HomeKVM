@@ -212,14 +212,14 @@ struct Card {
 
 impl App {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &Context,
         cfg: Config,
         shared: Arc<Shared>,
         tray: TrayHandle,
         net: NetHandle,
     ) -> Self {
-        install_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx);
+        install_fonts(ctx);
+        apply_theme(ctx);
         let mut cfg = cfg;
         let attached = if store_demo() {
             // Dev-only sample data for Store screenshots; never saved (`saved` matches).
@@ -859,6 +859,36 @@ impl eframe::App for App {
         // Keep the device list and diagnostics fresh while the window is open.
         ctx.request_repaint_after(Duration::from_secs(1));
 
+        let needed_height = self.panel(ctx);
+
+        // Fit the fixed-width window to its content so nothing is ever cut off,
+        // whatever the text wrapping or display scaling.
+        // The window opens invisible; it appears once the height is right (or after a
+        // few frames at most, so it can never stay hidden).
+        let current = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()));
+        let fits = !current.is_some_and(|h| (h - needed_height).abs() > 1.0);
+        if !fits {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(crate::WINDOW_WIDTH, needed_height)));
+            ctx.request_repaint();
+        }
+        if crate::win::reveal_pending() {
+            self.fit_frames += 1;
+            // Wait for a frame at the final size to be drawn, so it never appears empty.
+            if (fits && self.fit_frames >= 2) || self.fit_frames > 8 {
+                crate::win::reveal();
+                self.fit_frames = 0;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        self.save_if_changed();
+    }
+}
+
+impl App {
+    /// The window's content; returns the height it needs.
+    fn panel(&mut self, ctx: &Context) -> f32 {
         let mut needed_height = 0.0;
         egui::CentralPanel::default()
             .frame(Frame::central_panel(&ctx.style()).inner_margin(Margin::same(MARGIN)))
@@ -899,29 +929,7 @@ impl eframe::App for App {
                 let bottom = ui.cursor().min.y - ui.spacing().item_spacing.y;
                 needed_height = (bottom + MARGIN).clamp(300.0, 1200.0);
             });
-
-        // Fit the fixed-width window to its content so nothing is ever cut off,
-        // whatever the text wrapping or display scaling.
-        // The window opens invisible; it appears once the height is right (or after a
-        // few frames at most, so it can never stay hidden).
-        let current = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height()));
-        let fits = !current.is_some_and(|h| (h - needed_height).abs() > 1.0);
-        if !fits {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(crate::WINDOW_WIDTH, needed_height)));
-            ctx.request_repaint();
-        }
-        if crate::win::reveal_pending() {
-            self.fit_frames += 1;
-            // Wait for a frame at the final size to be drawn, so it never appears empty.
-            if (fits && self.fit_frames >= 2) || self.fit_frames > 8 {
-                crate::win::reveal();
-                self.fit_frames = 0;
-            } else {
-                ctx.request_repaint();
-            }
-        }
-
-        self.save_if_changed();
+        needed_height
     }
 }
 
@@ -1689,5 +1697,185 @@ fn diag_row(ui: &mut Ui, health: Health, label: &str, value: &str) {
     painter.text(Pos2::new(x, y), Align2::LEFT_CENTER, &shown, FontId::proportional(size), color);
     if shown != value {
         response.on_hover_text(value);
+    }
+}
+
+/// Dev check of the window's look, for UI library updates: draws the window with the
+/// sample data into a picture with a small software renderer, so the look before and
+/// after an update can be compared without running HomeKVM (no window, network or
+/// hooks). Writes a PPM picture:
+///
+///     HOMEKVM_DEMO=store HOMEKVM_THEME=dark HOMEKVM_SNAPSHOT=dark.ppm cargo test window_picture -- --ignored
+///
+/// HOMEKVM_DEMO=store-pair adds the pairing request; HOMEKVM_THEME is dark or light.
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+    use egui::epaint::{ClippedPrimitive, ImageData, Primitive, TextureId};
+    use std::collections::HashMap;
+
+    /// Display scaling for the picture (150%).
+    const SCALE: f32 = 1.5;
+
+    struct Texture {
+        size: [usize; 2],
+        pixels: Vec<Color32>,
+    }
+
+    fn image_pixels(image: &ImageData) -> (Vec<Color32>, [usize; 2]) {
+        match image {
+            ImageData::Color(c) => (c.pixels.clone(), c.size),
+            ImageData::Font(f) => (f.srgba_pixels(None).collect(), f.size),
+        }
+    }
+
+    fn apply(textures: &mut HashMap<TextureId, Texture>, delta: &egui::TexturesDelta) {
+        for (id, d) in &delta.set {
+            let (pixels, size) = image_pixels(&d.image);
+            match d.pos {
+                None => {
+                    textures.insert(*id, Texture { size, pixels });
+                }
+                Some([x0, y0]) => {
+                    let t = textures.get_mut(id).expect("partial update of a known texture");
+                    for y in 0..size[1] {
+                        for x in 0..size[0] {
+                            t.pixels[(y0 + y) * t.size[0] + x0 + x] = pixels[y * size[0] + x];
+                        }
+                    }
+                }
+            }
+        }
+        for id in &delta.free {
+            textures.remove(id);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn window_picture() {
+        let out = std::env::var("HOMEKVM_SNAPSHOT").expect("set HOMEKVM_SNAPSHOT=picture.ppm");
+        assert!(store_demo(), "set HOMEKVM_DEMO=store or store-pair");
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(SCALE);
+        let (net, tray) = (NetHandle::dummy(), TrayHandle::dummy());
+        let mut app = App::new(&ctx, Config::default(), Arc::new(Shared::default()), tray, net);
+        let mut textures = HashMap::new();
+        let mut height = 640.0;
+        let mut shapes = Vec::new();
+        // A few frames: egui measures on the first ones, and the columns even out.
+        for _ in 0..8 {
+            app.view = demo::view();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::WINDOW_WIDTH, height))),
+                ..Default::default()
+            };
+            let mut needed = height;
+            let output = ctx.run(input, |ctx| needed = app.panel(ctx));
+            apply(&mut textures, &output.textures_delta);
+            shapes = output.shapes;
+            height = needed;
+        }
+        let primitives = ctx.tessellate(shapes, SCALE);
+        let (w, h) = ((crate::WINDOW_WIDTH * SCALE).round() as usize, (height * SCALE).round() as usize);
+        let mut img = vec![[0.0f32; 4]; w * h];
+        for p in &primitives {
+            draw(&mut img, w, h, p, &textures);
+        }
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in &img {
+            for c in &px[..3] {
+                ppm.push((c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        std::fs::write(&out, ppm).expect("write the picture");
+    }
+
+    fn rgba(c: Color32) -> [f32; 4] {
+        let [r, g, b, a] = c.to_array();
+        [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
+    }
+
+    /// Bilinear, like the GPU (premultiplied colors).
+    fn sample(t: &Texture, u: f32, v: f32) -> [f32; 4] {
+        let (x, y) = (u * t.size[0] as f32 - 0.5, v * t.size[1] as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let at = |xi: f32, yi: f32| {
+            let xi = (xi as isize).clamp(0, t.size[0] as isize - 1) as usize;
+            let yi = (yi as isize).clamp(0, t.size[1] as isize - 1) as usize;
+            rgba(t.pixels[yi * t.size[0] + xi])
+        };
+        let (a, b, c, d) = (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0));
+        let mut o = [0.0; 4];
+        for i in 0..4 {
+            o[i] = (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy;
+        }
+        o
+    }
+
+    fn edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    }
+
+    /// Which of two triangles sharing an edge owns the pixels exactly on it, so they're
+    /// drawn once (the triangles go round it in opposite directions).
+    fn owns(a: (f32, f32), b: (f32, f32)) -> bool {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        dy > 0.0 || (dy == 0.0 && dx > 0.0)
+    }
+
+    fn draw(img: &mut [[f32; 4]], w: usize, h: usize, p: &ClippedPrimitive, textures: &HashMap<TextureId, Texture>) {
+        let Primitive::Mesh(mesh) = &p.primitive else { return };
+        let Some(tex) = textures.get(&mesh.texture_id) else { return };
+        let c = p.clip_rect;
+        let clip_x = ((c.min.x * SCALE).round().max(0.0) as usize, ((c.max.x * SCALE).round().max(0.0) as usize).min(w));
+        let clip_y = ((c.min.y * SCALE).round().max(0.0) as usize, ((c.max.y * SCALE).round().max(0.0) as usize).min(h));
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let mut v = [&mesh.vertices[tri[0] as usize], &mesh.vertices[tri[1] as usize], &mesh.vertices[tri[2] as usize]];
+            let pos = |v: &egui::epaint::Vertex| (v.pos.x * SCALE, v.pos.y * SCALE);
+            let mut area = edge(pos(v[0]), pos(v[1]), pos(v[2]));
+            if area == 0.0 {
+                continue;
+            }
+            if area < 0.0 {
+                v.swap(1, 2);
+                area = -area;
+            }
+            let q = [pos(v[0]), pos(v[1]), pos(v[2])];
+            let min_x = q.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(clip_x.0 as f32) as usize;
+            let max_x = (q.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil() as usize).min(clip_x.1);
+            let min_y = q.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(clip_y.0 as f32) as usize;
+            let max_y = (q.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as usize).min(clip_y.1);
+            let colors = [rgba(v[0].color), rgba(v[1].color), rgba(v[2].color)];
+            let edges = [(1, 2), (2, 0), (0, 1)];
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    let pt = (x as f32 + 0.5, y as f32 + 0.5);
+                    let mut wts = [0.0f32; 3];
+                    let mut inside = true;
+                    for (i, &(a, b)) in edges.iter().enumerate() {
+                        let e = edge(q[a], q[b], pt);
+                        if e < 0.0 || (e == 0.0 && !owns(q[a], q[b])) {
+                            inside = false;
+                            break;
+                        }
+                        wts[i] = e / area;
+                    }
+                    if !inside {
+                        continue;
+                    }
+                    let u = wts[0] * v[0].uv.x + wts[1] * v[1].uv.x + wts[2] * v[2].uv.x;
+                    let t = wts[0] * v[0].uv.y + wts[1] * v[1].uv.y + wts[2] * v[2].uv.y;
+                    let texel = sample(tex, u, t);
+                    let dst = &mut img[y * w + x];
+                    let src_a = (wts[0] * colors[0][3] + wts[1] * colors[1][3] + wts[2] * colors[2][3]) * texel[3];
+                    for i in 0..4 {
+                        let s = (wts[0] * colors[0][i] + wts[1] * colors[1][i] + wts[2] * colors[2][i]) * texel[i];
+                        dst[i] = s + dst[i] * (1.0 - src_a);
+                    }
+                }
+            }
+        }
     }
 }

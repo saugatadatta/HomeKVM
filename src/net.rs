@@ -242,6 +242,12 @@ impl NetHandle {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }
+
+    /// For tests: a handle that goes nowhere.
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        Self { tx: unbounded_channel().0 }
+    }
 }
 
 /// Start the network thread. `on_change` runs whenever the shared NetView changes.

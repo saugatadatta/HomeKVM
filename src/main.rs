@@ -124,7 +124,7 @@ fn main() {
         options,
         Box::new(move |cc| {
             win::register_main_window(cc);
-            Ok(Box::new(ui::App::new(cc, cfg, shared, tray, net)))
+            Ok(Box::new(ui::App::new(&cc.egui_ctx, cfg, shared, tray, net)))
         }),
     );
     if let Err(e) = result {

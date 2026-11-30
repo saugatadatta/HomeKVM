@@ -55,6 +55,12 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    /// For tests: a handle that goes nowhere.
+    #[cfg(test)]
+    pub fn dummy() -> Self {
+        Self { tx: channel().0, thread_id: 0 }
+    }
+
     pub fn refresh(&self) {
         let _ = self.tx.send(());
         unsafe {
