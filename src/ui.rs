@@ -13,7 +13,7 @@ use crate::state::{NetView, PairingView, PeerView, Shared, Status, UpdateState};
 use crate::{autostart, tray::TrayHandle};
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, Context, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
-    Response, RichText, Rounding, Sense, Stroke, TextFormat, Ui, UiBuilder, Vec2, ViewportCommand,
+    CornerRadius, Response, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui, UiBuilder, Vec2, ViewportCommand,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +28,9 @@ const COLUMN_GAP: f32 = 14.0;
 const CARD_GAP: f32 = 12.0;
 /// Inside a card.
 const CARD_PADDING: f32 = 14.0;
+/// The width of a framed box's border, which egui counts in the box's size: framed boxes
+/// take it off their padding.
+const BORDER: i8 = 1;
 /// Height of buttons and dropdowns that sit side by side.
 const CONTROL_HEIGHT: f32 = 30.0;
 /// One row in the Other PCs list, and the space between rows.
@@ -422,7 +425,7 @@ impl App {
                 ui.label(RichText::new("Name").color(p.tx));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.cfg.device_name)
-                        .margin(Margin::symmetric(10.0, 5.0))
+                        .margin(Margin::symmetric(10, 5))
                         .text_color(p.tx)
                         .desired_width(f32::INFINITY),
                 );
@@ -510,7 +513,9 @@ impl App {
             if scrolls {
                 self.first_peer = self.first_peer.min(count - shown);
                 if ui.rect_contains_pointer(area) {
-                    let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                    let wheel: f32 = ui.input(|i| {
+                        i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).sum()
+                    });
                     if wheel < 0.0 {
                         self.first_peer = (self.first_peer + 1).min(count - shown);
                     } else if wheel > 0.0 {
@@ -566,11 +571,11 @@ impl App {
 
     fn pairing_box(&mut self, ui: &mut Ui, pairing: &PairingView) {
         let p = pal(ui);
-        Frame::none()
+        Frame::NONE
             .fill(p.acbg)
             .stroke(Stroke::new(1.0_f32, p.ac))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(Margin::same(12.0))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(12 - BORDER))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let title = format!("Pairing with {}", pairing.name);
@@ -644,7 +649,7 @@ impl App {
         let hovered = ui.rect_contains_pointer(row);
         let painter = ui.painter().clone();
         let border = if hovered { Stroke::new(1.0_f32, p.line2) } else { Stroke::NONE };
-        painter.rect(row, 10.0, if hovered { p.hov } else { p.raise }, border);
+        painter.rect(row, 10.0, if hovered { p.hov } else { p.raise }, border, StrokeKind::Middle);
 
         let tile = Rect::from_min_size(Pos2::new(row.left() + 10.0, row.center().y - 17.0), Vec2::splat(34.0));
         painter.rect_filled(tile, 10.0, p.card);
@@ -748,12 +753,12 @@ impl App {
                 }
                 if highlight {
                     let p = pal(ui);
-                    Frame::none()
+                    Frame::NONE
                         .fill(p.acbg)
                         .stroke(Stroke::new(1.0_f32, p.acbg2))
-                        .rounding(Rounding::same(10.0))
-                        .inner_margin(Margin::symmetric(10.0, 4.0))
-                        .outer_margin(Margin::symmetric(-10.0, 0.0))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10 - BORDER, 4 - BORDER))
+                        .outer_margin(Margin::symmetric(-10, 0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             setting_row_tinted(ui, title, detail, on);
@@ -838,7 +843,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         if crate::win::settle_startup() {
             ctx.request_repaint();
         }
@@ -859,7 +865,7 @@ impl eframe::App for App {
         // Keep the device list and diagnostics fresh while the window is open.
         ctx.request_repaint_after(Duration::from_secs(1));
 
-        let needed_height = self.panel(ctx);
+        let needed_height = self.panel(ui);
 
         // Fit the fixed-width window to its content so nothing is ever cut off,
         // whatever the text wrapping or display scaling.
@@ -888,12 +894,13 @@ impl eframe::App for App {
 
 impl App {
     /// The window's content; returns the height it needs.
-    fn panel(&mut self, ctx: &Context) -> f32 {
+    fn panel(&mut self, ui: &mut Ui) -> f32 {
+        let ctx = &ui.ctx().clone();
         let mut needed_height = 0.0;
         egui::CentralPanel::default()
-            .frame(Frame::central_panel(&ctx.style()).inner_margin(Margin::same(MARGIN)))
+            .frame(Frame::central_panel(ui.style()).inner_margin(Margin::same(MARGIN as i8)))
             // No scrolling: the window's height follows its content (see below).
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.header(ui);
                 ui.add_space(14.0 - ui.spacing().item_spacing.y);
 
@@ -1041,17 +1048,17 @@ fn install_fonts(ctx: &Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts
         .font_data
-        .insert("icons".into(), egui::FontData::from_static(include_bytes!("../assets/fonts/homekvm-icons.ttf")));
+        .insert("icons".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/homekvm-icons.ttf"))));
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let load = |file: &str| std::fs::read(format!(r"{windir}\Fonts\{file}")).ok();
     let mut proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Some(bytes) = load("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(bytes)));
         proportional.insert(0, "segoe".into());
     }
     let mut strong = proportional.clone();
     if let Some(bytes) = load("seguisb.ttf") {
-        fonts.font_data.insert("segoe-semibold".into(), egui::FontData::from_owned(bytes));
+        fonts.font_data.insert("segoe-semibold".into(), Arc::new(egui::FontData::from_owned(bytes)));
         strong.insert(0, "segoe-semibold".into());
     }
     fonts.families.insert(FontFamily::Proportional, proportional);
@@ -1074,8 +1081,8 @@ fn apply_theme(ctx: &Context) {
             v.extreme_bg_color = p.bg;
             v.faint_bg_color = p.raise;
             v.window_stroke = Stroke::new(1.0_f32, p.line2);
-            v.window_rounding = Rounding::same(10.0);
-            v.menu_rounding = Rounding::same(10.0);
+            v.window_corner_radius = CornerRadius::same(10);
+            v.menu_corner_radius = CornerRadius::same(10);
             v.selection.bg_fill = p.ac;
             v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
             v.hyperlink_color = p.ac;
@@ -1084,7 +1091,7 @@ fn apply_theme(ctx: &Context) {
                 bg_fill: fill,
                 weak_bg_fill: fill,
                 bg_stroke: Stroke::new(1.0_f32, stroke),
-                rounding: Rounding::same(8.0),
+                corner_radius: CornerRadius::same(8),
                 fg_stroke: Stroke::new(1.0_f32, p.tx),
                 expansion: 0.0,
             };
@@ -1109,11 +1116,11 @@ fn apply_theme(ctx: &Context) {
 /// A card: an icon and a title on top (`right` adds to that line), then the content.
 fn card<R>(ui: &mut Ui, icon: &str, title: &str, right: impl FnOnce(&mut Ui), body: impl FnOnce(&mut Ui) -> R) -> R {
     let p = pal(ui);
-    Frame::none()
+    Frame::NONE
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.line))
-        .rounding(Rounding::same(14.0))
-        .inner_margin(Margin::same(CARD_PADDING))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(CARD_PADDING as i8 - BORDER))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let w = ui.available_width();
@@ -1197,15 +1204,15 @@ fn updates_panel(ui: &mut Ui, state: &UpdateState) {
         }
     };
 
-    Frame::none()
+    Frame::NONE
         .fill(p.raise)
         .stroke(Stroke::new(1.0_f32, p.line))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12 - BORDER, 9 - BORDER))
         .show(ui, |ui| {
             let w = ui.available_width();
             // As tall as the three lines of text, so the icon and button sit in the middle.
-            let rows = ui.fonts(|f| f.row_height(&FontId::proportional(13.0)) + 2.0 * f.row_height(&FontId::proportional(11.0)));
+            let rows = ui.fonts_mut(|f| f.row_height(&FontId::proportional(13.0)) + 2.0 * f.row_height(&FontId::proportional(11.0)));
             ui.allocate_ui_with_layout(Vec2::new(w, rows.max(CONTROL_HEIGHT)), Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 update_icon(ui, icon, color, spin);
@@ -1278,7 +1285,7 @@ fn update_icon(ui: &mut Ui, icon: &str, color: Color32, spin: bool) {
 fn progress_bar(ui: &mut Ui, percent: u8) {
     let p = pal(ui);
     // As tall as the line of text it replaces, so the panel doesn't change height.
-    let line = ui.fonts(|f| f.row_height(&FontId::proportional(11.0)));
+    let line = ui.fonts_mut(|f| f.row_height(&FontId::proportional(11.0)));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(180.0_f32.min(ui.available_width()), line), Sense::hover());
     let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
     ui.painter().rect_filled(track, 2.0, p.off);
@@ -1301,7 +1308,7 @@ fn status_pill(ui: &mut Ui, status: Status) {
     let size = Vec2::new(10.0 + 7.0 + 6.0 + galley.size().x + 10.0, 22.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
-    painter.rect(rect, 11.0, p.raise, Stroke::new(1.0_f32, p.line));
+    painter.rect(rect, 11.0, p.raise, Stroke::new(1.0_f32, p.line), StrokeKind::Middle);
     painter.circle_filled(Pos2::new(rect.left() + 13.5, rect.center().y), 3.5, dot);
     painter.galley(Pos2::new(rect.left() + 23.0, rect.center().y - galley.size().y / 2.0), galley, p.tx2);
 }
@@ -1311,7 +1318,7 @@ fn count_chip(ui: &mut Ui, count: usize) {
     let p = pal(ui);
     let galley = ui.painter().layout_no_wrap(count.to_string(), FontId::proportional(11.0), p.tx2);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 18.0), Sense::hover());
-    ui.painter().rect(rect, 9.0, p.raise, Stroke::new(1.0_f32, p.line));
+    ui.painter().rect(rect, 9.0, p.raise, Stroke::new(1.0_f32, p.line), StrokeKind::Middle);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.tx2);
 }
 
@@ -1430,7 +1437,7 @@ fn slider(ui: &mut Ui, value: &mut u32, (min, max): (u32, u32), step: u32, width
 fn round_button(ui: &mut Ui, center: Pos2, icon: &str, id: &str) -> bool {
     let p = pal(ui);
     let rect = Rect::from_center_size(center, Vec2::splat(22.0));
-    let response = ui.interact(rect, ui.id().with(("round", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = ui.interact(rect, ui.scope_id().with(("round", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = response.hovered();
     ui.painter().circle(center, 11.0, if hovered { p.hov } else { p.card }, Stroke::new(1.0_f32, if hovered { p.tx3 } else { p.line2 }));
     ui.painter().text(center, Align2::CENTER_CENTER, icon, icon_font(13.0), if hovered { p.tx } else { p.tx2 });
@@ -1441,7 +1448,7 @@ fn round_button(ui: &mut Ui, center: Pos2, icon: &str, id: &str) -> bool {
 /// mouse; this PC is outlined in blue.
 fn screen_card(ui: &mut Ui, rect: Rect, card: &Card, id: &str) {
     let p = pal(ui);
-    let hovered = ui.interact(rect, ui.id().with(("screen", id)), Sense::hover()).hovered();
+    let hovered = ui.interact(rect, ui.scope_id().with(("screen", id)), Sense::hover()).hovered();
     let painter = ui.painter().clone();
     let c = rect.center();
 
@@ -1457,7 +1464,7 @@ fn screen_card(ui: &mut Ui, rect: Rect, card: &Card, id: &str) {
     } else {
         (if hovered { p.hov } else { p.raise }, Stroke::new(1.0_f32, if hovered { p.tx3 } else { p.line2 }))
     };
-    painter.rect(rect.shrink(0.5), 12.0, fill, stroke);
+    painter.rect(rect.shrink(0.5), 12.0, fill, stroke, StrokeKind::Middle);
 
     // The device in a small tile.
     let tile = Rect::from_center_size(Pos2::new(c.x, rect.top() + 24.0), Vec2::new(38.0, 30.0));
@@ -1514,7 +1521,7 @@ fn trash_button(ui: &mut Ui, row_hovered: bool) -> bool {
     }
     let response = response.on_hover_text("Forget this PC").on_hover_cursor(egui::CursorIcon::PointingHand);
     let color = if response.hovered() {
-        ui.painter().rect(rect, 8.0, p.bad.gamma_multiply(0.15), Stroke::new(1.0_f32, p.bad.gamma_multiply(0.7)));
+        ui.painter().rect(rect, 8.0, p.bad.gamma_multiply(0.15), Stroke::new(1.0_f32, p.bad.gamma_multiply(0.7)), StrokeKind::Middle);
         p.bad
     } else {
         p.tx2
@@ -1559,7 +1566,7 @@ fn about_badge(ui: &mut Ui) {
     }
     let hovered = response.hovered();
     let painter = ui.painter();
-    painter.rect(rect, 10.0, p.card, Stroke::new(1.0_f32, if hovered { p.ac } else { p.line2 }));
+    painter.rect(rect, 10.0, p.card, Stroke::new(1.0_f32, if hovered { p.ac } else { p.line2 }), StrokeKind::Middle);
     painter.text(Pos2::new(rect.left() + pad + icon / 2.0, rect.center().y), Align2::CENTER_CENTER, I_GITHUB, icon_font(18.0), p.tx);
     let x = rect.left() + pad + icon + gap;
     let line_h = top.size().y;
@@ -1593,7 +1600,7 @@ fn describe(a: &Attached) -> String {
 /// The largest size (from `max` down to 11) at which `s` fits in `max_width`. If it
 /// doesn't fit even at 11, it is shortened with "…".
 fn fit(ui: &Ui, s: &str, max_width: f32, max: f32, font: fn(f32) -> FontId) -> (String, f32) {
-    let width = |t: &str, size: f32| ui.fonts(|f| f.layout_no_wrap(t.to_owned(), font(size), Color32::WHITE).size().x);
+    let width = |t: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(t.to_owned(), font(size), Color32::WHITE).size().x);
     let mut size = max;
     while size >= 11.0 {
         if width(s, size) <= max_width {
@@ -1725,12 +1732,11 @@ mod snapshot {
     fn image_pixels(image: &ImageData) -> (Vec<Color32>, [usize; 2]) {
         match image {
             ImageData::Color(c) => (c.pixels.clone(), c.size),
-            ImageData::Font(f) => (f.srgba_pixels(None).collect(), f.size),
-        }
+            }
     }
 
-    fn apply(textures: &mut HashMap<TextureId, Texture>, delta: &egui::TexturesDelta) {
-        for (id, d) in &delta.set {
+    fn apply(textures: &mut HashMap<TextureId, Texture>, delta: &mut egui::TexturesDelta) {
+        for (id, d) in delta.set.iter().flat_map(|(id, ds)| ds.iter().map(move |d| (id, d))) {
             let (pixels, size) = image_pixels(&d.image);
             match d.pos {
                 None => {
@@ -1749,6 +1755,7 @@ mod snapshot {
         for id in &delta.free {
             textures.remove(id);
         }
+        delta.clear();
     }
 
     #[test]
@@ -1771,8 +1778,8 @@ mod snapshot {
                 ..Default::default()
             };
             let mut needed = height;
-            let output = ctx.run(input, |ctx| needed = app.panel(ctx));
-            apply(&mut textures, &output.textures_delta);
+            let mut output = ctx.run_ui(input, |ui| needed = app.panel(ui));
+            apply(&mut textures, &mut output.textures_delta);
             shapes = output.shapes;
             height = needed;
         }

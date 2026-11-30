@@ -17,7 +17,15 @@ default = ["input"]
 input = []
 
 [dependencies]
-eframe = "0.29"
+# OpenGL (glow), as before 0.37 made wgpu the default: the DLL hardening in win.rs loads
+# opengl32.dll from System32, and the window's fade relies on it (see win.rs, set_alpha).
+eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+] }
 mdns-sd = { version = "0.22", default-features = false }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 raw-window-handle = "0.6"
