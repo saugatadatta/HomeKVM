@@ -3,6 +3,16 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [Unreleased]
+
+### Changed
+- The list of other PCs: when more PCs are found than fit, the list fills its box and a
+  round arrow floats over its faded edge (down, and up once you've scrolled), with a
+  tooltip. Click it or use the mouse wheel. The window keeps its size however many PCs
+  there are.
+- Newer window library (egui 0.37) and Windows API bindings (windows 0.62). Text looks
+  very slightly different.
+
 ## [0.11.0]
 
 A security release. Update every PC: pairing needs 0.11 on both PCs.

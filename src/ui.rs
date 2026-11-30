@@ -36,6 +36,11 @@ const CONTROL_HEIGHT: f32 = 30.0;
 /// One row in the Other PCs list, and the space between rows.
 const ROW_HEIGHT: f32 = 50.0;
 const ROW_GAP: f32 = 6.0;
+/// The round scroll arrows over the list of PCs, when there are more than fit: their size,
+/// their distance from the list's edge, and the fade under them.
+const ARROW_SIZE: f32 = 34.0;
+const ARROW_GAP: f32 = 4.0;
+const FADE: f32 = 56.0;
 /// Rows the Other PCs list asks room for before it scrolls.
 const MIN_ROWS: usize = 3;
 /// Room under the rows for the "more PCs show up here" note.
@@ -496,7 +501,9 @@ impl App {
             }
 
             // The rows, then a note in the room that's left. With more PCs than fit, the
-            // rows take all the room and round buttons scroll them.
+            // rows take all the room between an up and a down arrow, which scroll them (as
+            // does the mouse wheel). The room never depends on how many PCs there are, so
+            // the window keeps its size.
             let step = ROW_HEIGHT + ROW_GAP;
             let wanted_rows = count.clamp(1, MIN_ROWS);
             let space = wanted_rows as f32 * step - ROW_GAP + FILLER + extra;
@@ -504,39 +511,52 @@ impl App {
             let (area, _) = ui.allocate_exact_size(Vec2::new(width, space), Sense::hover());
 
             let with_note = ((space - FILLER + ROW_GAP) / step).floor().max(0.0) as usize;
-            let (shown, scrolls) = if count <= with_note {
-                (count, false)
+            // How many whole rows fit in the room.
+            let fits = (((space + ROW_GAP) / step).floor().max(1.0)) as usize;
+            let scrolls = count > with_note && count > fits;
+            let (shown, up, down) = if !scrolls {
+                self.first_peer = 0;
+                (count, false, false)
             } else {
-                let fit = (((space + ROW_GAP) / step).floor() as usize).max(1);
-                (fit.min(count), count > fit)
-            };
-            if scrolls {
-                self.first_peer = self.first_peer.min(count - shown);
+                // More PCs than fit: the rows fill the whole room, the last one cut off at
+                // the bottom, and a round arrow floats over the faded edge.
+                let last = count - fits;
                 if ui.rect_contains_pointer(area) {
                     let wheel: f32 = ui.input(|i| {
                         i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).sum()
                     });
                     if wheel < 0.0 {
-                        self.first_peer = (self.first_peer + 1).min(count - shown);
+                        self.first_peer += 1;
                     } else if wheel > 0.0 {
                         self.first_peer = self.first_peer.saturating_sub(1);
                     }
                 }
-            } else {
-                self.first_peer = 0;
-            }
-            let row_w = if scrolls { width - 32.0 } else { width };
+                self.first_peer = self.first_peer.min(last);
+                let visible = ((space / step).ceil() as usize).min(count - self.first_peer);
+                (visible, self.first_peer > 0, self.first_peer < last)
+            };
+            // The rows are clipped to the room, so a cut-off row can't be clicked outside it.
+            let mut rows_ui = ui.new_child(UiBuilder::new().max_rect(area));
+            rows_ui.set_clip_rect(area.intersect(ui.clip_rect()));
             for (k, peer) in peers.iter().skip(self.first_peer).take(shown).enumerate() {
-                let row = Rect::from_min_size(Pos2::new(area.left(), area.top() + k as f32 * step), Vec2::new(row_w, ROW_HEIGHT));
-                self.peer_row(ui, row, peer, busy);
+                let row = Rect::from_min_size(Pos2::new(area.left(), area.top() + k as f32 * step), Vec2::new(width, ROW_HEIGHT));
+                self.peer_row(&mut rows_ui, row, peer, busy);
             }
             if scrolls {
-                let x = area.right() - 12.0;
-                if self.first_peer > 0 && round_button(ui, Pos2::new(x, area.top() + 12.0), I_UP, "scroll-up") {
-                    self.first_peer -= 1;
+                let x = area.center().x;
+                if up {
+                    fade(ui, Rect::from_min_size(area.min, Vec2::new(width, FADE)), p.card, true);
+                    let center = Pos2::new(x, area.top() + ARROW_GAP + ARROW_SIZE / 2.0);
+                    if floating_arrow(ui, center, I_UP, "scroll-up", "Scroll up to see more") {
+                        self.first_peer -= 1;
+                    }
                 }
-                if self.first_peer + shown < count && round_button(ui, Pos2::new(x, area.bottom() - 12.0), I_DOWN, "scroll-down") {
-                    self.first_peer += 1;
+                if down {
+                    fade(ui, Rect::from_min_max(Pos2::new(area.left(), area.bottom() - FADE), area.max), p.card, false);
+                    let center = Pos2::new(x, area.bottom() - ARROW_GAP - ARROW_SIZE / 2.0);
+                    if floating_arrow(ui, center, I_DOWN, "scroll-down", "Scroll down to see more") {
+                        self.first_peer += 1;
+                    }
                 }
             } else {
                 // The note sits in the middle of the room under the rows.
@@ -955,7 +975,8 @@ pub fn apply_settings(cfg: &Config, attached: &Attached) {
 
 /// Dev builds only: HOMEKVM_DEMO=store shows sample PCs, settings and diagnostics
 /// everywhere, for Microsoft Store screenshots (no real names or addresses);
-/// HOMEKVM_DEMO=store-pair adds a pairing request. Release builds don't contain it.
+/// HOMEKVM_DEMO=store-pair adds a pairing request, HOMEKVM_DEMO=store-many more PCs than
+/// fit in the list (store-many-N: N PCs). Release builds don't contain it.
 fn store_demo() -> bool {
     demo::on()
 }
@@ -993,9 +1014,18 @@ mod demo {
             wants_to_pair: false,
             untrusted_back: false,
         };
+        let mut peers = vec![pc("CREATORX", true, "192.168.1.24"), pc("Office PC", true, "192.168.1.31"), pc("Media PC", false, "192.168.1.40")];
+        // store-many: 8 PCs; store-many-N: N PCs.
+        if let Some(n) = mode().strip_prefix("store-many") {
+            let total: usize = n.trim_start_matches('-').parse().unwrap_or(8);
+            let more = ["Kids PC", "Studio", "Garage PC", "Den laptop", "Guest PC", "Attic PC", "Lab PC"];
+            for (n, name) in more.iter().enumerate().take(total.saturating_sub(peers.len())) {
+                peers.push(pc(name, false, &format!("192.168.1.{}", 50 + n)));
+            }
+        }
         NetView {
             my_id: "7F3A…C21B".into(),
-            peers: vec![pc("CREATORX", true, "192.168.1.24"), pc("Office PC", true, "192.168.1.31"), pc("Media PC", false, "192.168.1.40")],
+            peers,
             pairing: (mode() == "store-pair").then(|| PairingView {
                 id: "Media PC".into(),
                 name: "Media PC".into(),
@@ -1433,7 +1463,42 @@ fn slider(ui: &mut Ui, value: &mut u32, (min, max): (u32, u32), step: u32, width
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A round button with an icon (paging the screens, scrolling the list).
+/// A round arrow floating over the edge of the list of PCs: tinted with an accent ring,
+/// filled in when the mouse is over it, with a tooltip.
+fn floating_arrow(ui: &mut Ui, center: Pos2, icon: &str, id: &str, tip: &str) -> bool {
+    let p = pal(ui);
+    let rect = Rect::from_center_size(center, Vec2::splat(ARROW_SIZE));
+    let response = ui
+        .interact(rect, ui.scope_id().with(("arrow", id)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    let (fill, ring, color) = if response.hovered() { (p.ac, p.ac, Color32::WHITE) } else { (p.acbg2, p.ac, p.ac) };
+    ui.painter().circle(center, ARROW_SIZE / 2.0, fill, Stroke::new(1.0_f32, ring));
+    ui.painter().text(center, Align2::CENTER_CENTER, icon, icon_font(18.0), color);
+    response.clicked()
+}
+
+/// The list's edge fading into the card: from clear to `color`, towards the top or the
+/// bottom edge. Solid for the last part, so the arrow has a calm background and bright
+/// buttons in the cut-off row don't show through.
+fn fade(ui: &Ui, rect: Rect, color: Color32, towards_top: bool) {
+    let mut mesh = egui::Mesh::default();
+    // Rows of vertices from the clear end to the solid edge.
+    let stops = [(0.0, Color32::TRANSPARENT), (0.4, color.gamma_multiply(0.8)), (0.65, color), (1.0, color)];
+    for (t, c) in stops {
+        let y = if towards_top { rect.bottom() - t * rect.height() } else { rect.top() + t * rect.height() };
+        mesh.colored_vertex(Pos2::new(rect.left(), y), c);
+        mesh.colored_vertex(Pos2::new(rect.right(), y), c);
+    }
+    for i in 0..(stops.len() as u32 - 1) {
+        let k = i * 2;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 3, k + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// A round button with an icon (paging the screens).
 fn round_button(ui: &mut Ui, center: Pos2, icon: &str, id: &str) -> bool {
     let p = pal(ui);
     let rect = Rect::from_center_size(center, Vec2::splat(22.0));
@@ -1714,7 +1779,9 @@ fn diag_row(ui: &mut Ui, health: Health, label: &str, value: &str) {
 ///
 ///     HOMEKVM_DEMO=store HOMEKVM_THEME=dark HOMEKVM_SNAPSHOT=dark.ppm cargo test window_picture -- --ignored
 ///
-/// HOMEKVM_DEMO=store-pair adds the pairing request; HOMEKVM_THEME is dark or light.
+/// HOMEKVM_DEMO=store-pair adds the pairing request, store-many more PCs than fit;
+/// HOMEKVM_THEME is dark or light. HOMEKVM_SCROLL=n starts the list n rows down, and
+/// HOMEKVM_HOVER=x,y puts the mouse there (in points), long enough for tooltips.
 #[cfg(test)]
 mod snapshot {
     use super::*;
@@ -1770,11 +1837,19 @@ mod snapshot {
         let mut textures = HashMap::new();
         let mut height = 640.0;
         let mut shapes = Vec::new();
+        app.first_peer = std::env::var("HOMEKVM_SCROLL").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let hover = std::env::var("HOMEKVM_HOVER").ok().and_then(|v| {
+            let (x, y) = v.split_once(',')?;
+            Some(Pos2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
         // A few frames: egui measures on the first ones, and the columns even out.
-        for _ in 0..8 {
+        for frame in 0..10 {
             app.view = demo::view();
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::WINDOW_WIDTH, height))),
+                time: Some(frame as f64 * 0.2),
+                // Moved there once; tooltips show once the mouse stays still.
+                events: hover.filter(|_| frame == 0).map(|at| vec![egui::Event::PointerMoved(at)]).unwrap_or_default(),
                 ..Default::default()
             };
             let mut needed = height;
