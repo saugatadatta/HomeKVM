@@ -536,9 +536,9 @@ mod store {
     use crate::state::UpdateState;
     use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
-    use windows::core::Interface;
-    use windows::Foundation::Collections::IVectorView;
-    use windows::Foundation::{AsyncOperationProgressHandler, IAsyncOperationWithProgress};
+    use windows::core::{Interface, Ref};
+    use windows_collections::IVectorView;
+    use windows_future::{AsyncOperationProgressHandler, IAsyncOperationWithProgress};
     use windows::Services::Store::{
         StoreContext, StorePackageUpdate, StorePackageUpdateResult, StorePackageUpdateState, StorePackageUpdateStatus,
     };
@@ -639,7 +639,7 @@ mod store {
 
     fn check() -> Result<Option<Found>, String> {
         let context = context().map_err(message)?;
-        let updates = context.GetAppAndOptionalStorePackageUpdatesAsync().and_then(|op| op.get()).map_err(message)?;
+        let updates = context.GetAppAndOptionalStorePackageUpdatesAsync().and_then(|op| op.join()).map_err(message)?;
         if updates.Size().map_err(message)? == 0 {
             return Ok(None);
         }
@@ -656,14 +656,14 @@ mod store {
     /// The Store reports download progress from 0 to 0.8, then installing to 1.
     fn watch(op: &Operation, version: &str, installing: bool, set: &Set) {
         let (version, set) = (version.to_string(), set.clone());
-        let mut shown = u8::MAX;
-        let _ = op.SetProgress(&AsyncOperationProgressHandler::new(move |_, status: &StorePackageUpdateStatus| {
+        // The handler may be called on any thread, so the last percent shown is atomic.
+        let shown = std::sync::atomic::AtomicU8::new(u8::MAX);
+        let _ = op.SetProgress(&AsyncOperationProgressHandler::new(move |_, status: Ref<StorePackageUpdateStatus>| {
             if installing {
                 set(UpdateState::Installing(version.clone()));
             } else {
                 let percent = (status.TotalDownloadProgress / 0.8 * 100.0).clamp(0.0, 100.0) as u8;
-                if percent != shown {
-                    shown = percent;
+                if shown.swap(percent, SeqCst) != percent {
                     set(UpdateState::Downloading { version: version.clone(), percent });
                 }
             }
@@ -672,7 +672,7 @@ mod store {
     }
 
     fn finished(op: Operation) -> Result<(), String> {
-        let result = op.get().map_err(message)?;
+        let result = op.join().map_err(message)?;
         match result.OverallState().map_err(message)? {
             StorePackageUpdateState::Canceled => Err("the update was canceled".into()),
             StorePackageUpdateState::ErrorLowBattery => Err("the battery is too low; plug in and try again".into()),

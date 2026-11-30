@@ -65,7 +65,7 @@ pub fn apply(enable: bool) -> Result<(), String> {
 }
 
 fn startup_task() -> windows::core::Result<windows::ApplicationModel::StartupTask> {
-    windows::ApplicationModel::StartupTask::GetAsync(&windows::core::HSTRING::from(STARTUP_TASK_ID))?.get()
+    windows::ApplicationModel::StartupTask::GetAsync(&windows::core::HSTRING::from(STARTUP_TASK_ID))?.join()
 }
 
 fn startup_task_enabled() -> windows::core::Result<bool> {
@@ -80,7 +80,7 @@ fn apply_startup_task(enable: bool) -> Result<(), String> {
     if !enable {
         return task.Disable().map_err(|e| e.to_string());
     }
-    match task.RequestEnableAsync().and_then(|op| op.get()).map_err(|e| e.to_string())? {
+    match task.RequestEnableAsync().and_then(|op| op.join()).map_err(|e| e.to_string())? {
         StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => Ok(()),
         StartupTaskState::DisabledByUser => {
             Err("turned off in Windows Settings > Apps > Startup; turn HomeKVM on there".into())

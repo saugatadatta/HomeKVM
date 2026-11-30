@@ -17,9 +17,9 @@ use crate::net::{self, FetchMsg};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use windows::core::{implement, Error, Result, HRESULT, PCWSTR};
+use windows::core::{implement, Error, Ref, Result, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, DV_E_FORMATETC, E_FAIL, E_NOTIMPL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_ACCESSDENIED,
+    DV_E_FORMATETC, E_FAIL, E_NOTIMPL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_ACCESSDENIED,
     STG_E_INVALIDFUNCTION,
 };
 use windows::Win32::System::Com::{
@@ -354,7 +354,7 @@ impl IDataObject_Impl for FilesData_Impl {
         unsafe { SHCreateStdEnumFmtEtc(&self.formats()) }
     }
 
-    fn DAdvise(&self, _format: *const FORMATETC, _advf: u32, _sink: Option<&IAdviseSink>) -> Result<u32> {
+    fn DAdvise(&self, _format: *const FORMATETC, _advf: u32, _sink: Ref<'_, IAdviseSink>) -> Result<u32> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
     }
 
@@ -473,7 +473,7 @@ impl IStream_Impl for NetStream_Impl {
         Err(STG_E_ACCESSDENIED.into())
     }
 
-    fn CopyTo(&self, _to: Option<&IStream>, _cb: u64, _read: *mut u64, _written: *mut u64) -> Result<()> {
+    fn CopyTo(&self, _to: Ref<'_, IStream>, _cb: u64, _read: *mut u64, _written: *mut u64) -> Result<()> {
         Err(E_NOTIMPL.into())
     }
 
