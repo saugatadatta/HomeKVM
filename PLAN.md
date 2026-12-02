@@ -154,7 +154,7 @@ Steps:
 5. In parallel: the Microsoft Store as a second channel. GitHub Actions builds an MSIX
    package from the same exe on every push and, once Partner Center is set up, submits it
    on every version tag. The Store signs and updates that version. See [STORE.md](STORE.md).
-   *(Submitted 2026-11-28; resubmitting with 0.11.0 after a keyword change.)*
+   *(In the Microsoft Store since 2026-12-02: https://apps.microsoft.com/detail/9P4H0H9835CN)*
 
 Separately from code signing, every update is signed with HomeKVM's own release key since
 0.11.0, and the app installs only signed updates (see SIGNING.md, "Update signing key").

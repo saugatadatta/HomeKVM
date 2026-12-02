@@ -1,0 +1,41 @@
+# Checks the Microsoft Store setup without changing anything: signs in to Partner Center
+# with the secrets of the "store" environment and reads the app's details and its latest
+# submission. Run it by hand (Actions → Store check → Run workflow) after setting or
+# renewing the secrets; see STORE.md.
+name: Store check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    environment: store
+    steps:
+      - name: Set up the Microsoft Store CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+
+      - name: Sign in and read the app
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+          # The Store ID; the variable switches on automatic submission, so the check
+          # works before it's set.
+          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID || '9P4H0H9835CN' }}
+        run: |
+          foreach ($name in 'TENANT_ID', 'SELLER_ID', 'CLIENT_ID', 'CLIENT_SECRET') {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { throw "The secret PARTNER_CENTER_$name isn't set in the store environment" }
+          }
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't sign in to Partner Center" }
+          msstore apps get $env:PRODUCT_ID
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't read the app $env:PRODUCT_ID" }
+          msstore submission status $env:PRODUCT_ID
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't read the app's submission status" }
+          Write-Output "The Store setup works."

@@ -1,11 +1,13 @@
 # Microsoft Store
 
+HomeKVM is in the Microsoft Store: [https://apps.microsoft.com/detail/9P4H0H9835CN](https://apps.microsoft.com/detail/9P4H0H9835CN)
+
 HomeKVM is published two ways from the same code:
 
 | | GitHub Releases | Microsoft Store |
 |---|---|---|
 | File | `HomeKVM.exe` (single portable file) | MSIX package |
-| Signed by | SignPath Foundation (once approved) | Microsoft, when published |
+| Signed by | SignPath Foundation (once approved) | Microsoft (the package; see below) |
 | Updates | HomeKVM downloads from GitHub Releases | The Store downloads (asked through `StoreContext`) |
 | Start at sign-in | Run key | The package's startup task |
 
@@ -19,6 +21,12 @@ then **Restart to update** (nothing installs before that). The Store version ask
 through Windows' `StoreContext` API: it downloads silently when the Store allows it,
 otherwise the panel shows **Download** and the Store asks first. The Store only answers apps
 installed from the Store, so this can only be seen once a newer version is live there.
+
+The Store signs the **package**, not the exe inside it, so the Digital Signatures tab of
+the installed `HomeKVM.exe` is empty. Windows checks the package's signature when it
+installs it and keeps the files read-only. To see it, run
+`Get-AppxPackage iAmSaugata.HomeKVM | Select-Object Version, SignatureKind` in PowerShell:
+`SignatureKind` is `Store`, which means Microsoft signed it.
 
 ## What's automated
 On every push, GitHub Actions builds the Store package (`HomeKVM-<version>.msixupload`, a run
@@ -56,14 +64,16 @@ In the app's **Product management → Product identity** page, copy these into G
 Also add **`MSSTORE_PRODUCT_ID`**: the app's Store ID (12 characters, like `9NBLGGH4XXXX`),
 shown on the same page. Setting this one switches on automatic submission.
 
-### 3. API access for GitHub Actions: four repository secrets
+### 3. API access for GitHub Actions: four secrets in the `store` environment
 1. In Partner Center, open **Account settings → User management → Microsoft Entra
    applications**, and associate a Microsoft Entra tenant if asked (you can create one there
    for free).
 2. **Create a new Microsoft Entra application** with the **Manager** role, then
    **add a new key** (client secret). Copy it right away: it's shown only once.
-3. Add these GitHub **secrets** (repository **Settings → Secrets and variables → Actions →
-   Secrets**):
+3. Add these as secrets of the GitHub environment **`store`** (repository **Settings →
+   Environments → store**; it only lets version tags and `main` use them). Or from a terminal,
+   where `gh` asks for each value without showing it:
+   `gh secret set PARTNER_CENTER_TENANT_ID --env store` (and the same for the other three).
 
 | GitHub secret | Where to find it |
 |---|---|
@@ -71,6 +81,11 @@ shown on the same page. Setting this one switches on automatic submission.
 | `PARTNER_CENTER_CLIENT_ID` | The application's Client ID |
 | `PARTNER_CENTER_CLIENT_SECRET` | The key from step 2 |
 | `PARTNER_CENTER_SELLER_ID` | Seller ID, under Account settings → Legal info |
+
+4. Check them: run the **Store check** workflow (Actions → Store check → Run workflow). It
+   signs in and reads the app's details and submission status; it changes nothing.
+5. Then set the repository variable **`MSSTORE_PRODUCT_ID`** to `9P4H0H9835CN`. From the
+   next version tag on, the release workflow submits the Store package by itself.
 
 ### 4. The first submission (once, by hand)
 The Store needs the listing details once before automation can take over. Create the first
@@ -86,15 +101,18 @@ submission in Partner Center:
 - **Submission options → Notes for certification:** paste the notes below. They explain the
   keyboard and mouse hooks and the `runFullTrust` capability before reviewers ask.
 
-After it passes certification, every new version tag submits automatically.
+After it passes certification, every new version tag submits automatically (once the
+secrets and `MSSTORE_PRODUCT_ID` are set). A tag's submission goes straight to
+certification with the listing and notes of the last published submission; the Store
+publishes it when it passes.
 
 ## The Store listing
-HomeKVM is reserved as **HomeKVM** (Store ID `9P4H0H9835CN`, publisher **iAmSaugata**). The
+HomeKVM is listed as **HomeKVM** (Store ID `9P4H0H9835CN`, publisher **iAmSaugata**). The
 first submission, 0.10.3, went to certification on 2026-11-28. On 2026-11-29 it came back
 with one change to make: the keyword "mouse without borders" is another product's title
-(policy 10.1.3). The next submission uses the keywords below and the 0.11.0 package (the
-`HomeKVM-store-…` artifact of its build), with the updated certification notes. These are
-the values to submit with, so later listing updates stay consistent.
+(policy 10.1.3). The resubmission with the keywords below, the 0.11.0 package and the
+updated certification notes passed, and HomeKVM is in the Store since 2026-12-02. These are
+the values it was submitted with, so later listing updates stay consistent.
 
 **Pricing and availability:** Free (base price 0), all worldwide markets, public and
 discoverable, released as soon as it passes certification.

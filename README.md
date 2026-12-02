@@ -61,14 +61,14 @@ These are the Microsoft Store screenshots, made from a dev build with sample PCs
 - **Code signing:** applied for with SignPath Foundation (see [SIGNING.md](SIGNING.md)).
   Until it's approved, releases aren't code-signed; updates are still signed with HomeKVM's
   own release key.
-- **Microsoft Store:** submitted. The first review asked for one change to the search
-  keywords; the next submission is 0.11.0 (see [STORE.md](STORE.md)).
+- **Microsoft Store:** [HomeKVM is in the Microsoft Store](https://apps.microsoft.com/detail/9P4H0H9835CN) since
+  2026-12-02, starting with 0.11.0 (see [STORE.md](STORE.md)).
 
 ## Download
-Two ways, same app: a single portable `HomeKVM.exe` from GitHub Releases (below), or the
-[Microsoft Store](https://apps.microsoft.com/detail/9P4H0H9835CN) (submitted; the link works
-once Microsoft approves it, see [STORE.md](STORE.md)). The Store version is updated by the
-Store; the GitHub version updates itself from GitHub Releases.
+Two ways, same app: the [Microsoft Store](https://apps.microsoft.com/detail/9P4H0H9835CN), or a
+single portable `HomeKVM.exe` from GitHub Releases (below). The Store version is signed by
+Microsoft and updated by the Store; the GitHub version updates itself from GitHub Releases.
+Store and GitHub copies pair and work together.
 
 Get `HomeKVM.exe` from [Releases](https://github.com/saugatadatta/HomeKVM/releases/latest).
 It's a single file: run it on each PC. Every release is built from this repo by GitHub
