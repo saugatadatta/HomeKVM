@@ -1,6 +1,6 @@
 <div align="center">
 
-# <img src="docs/store/app-tile-icon-300x300.png" alt="" width="44" align="middle"> HomeKVM
+# <img src="docs/store/app-tile-icon-300x300.png" alt="" width="44" align="absmiddle"> HomeKVM
 
 **One keyboard and mouse for all your Windows PCs.**<br>
 Shared clipboard and copy-paste files. Free, open source, encrypted.
