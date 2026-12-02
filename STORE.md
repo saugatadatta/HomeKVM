@@ -2,6 +2,9 @@
 
 HomeKVM is in the Microsoft Store: [https://apps.microsoft.com/detail/9P4H0H9835CN](https://apps.microsoft.com/detail/9P4H0H9835CN)
 
+How releases reach the Store, the secrets involved and what to do when a step fails are
+in [MAINTAINING.md](MAINTAINING.md). This page has the listing and the one-time setup.
+
 HomeKVM is published two ways from the same code:
 
 | | GitHub Releases | Microsoft Store |

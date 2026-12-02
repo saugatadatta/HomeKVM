@@ -193,6 +193,11 @@ Development builds (`cargo run`) never register themselves to start at sign-in.
 For development, `HOMEKVM_PROFILE=b` runs a second, separate copy on the same PC (debug
 builds only).
 
+## Maintaining
+How builds, releases and the Microsoft Store submission are set up, and how to keep them
+working (secrets, keys that expire, what to do when a step fails): see
+[MAINTAINING.md](MAINTAINING.md).
+
 ## License
 MIT. See [LICENSE](LICENSE).
 

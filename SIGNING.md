@@ -1,5 +1,7 @@
 # Code signing with SignPath Foundation
 
+*(How this fits into the release workflow: [MAINTAINING.md](MAINTAINING.md).)*
+
 HomeKVM releases are to be signed for free through [SignPath Foundation](https://signpath.org),
 which signs open-source projects. The certificate stays in SignPath's hardware security
 module: nobody, including the project, can sign anything outside the approved GitHub
