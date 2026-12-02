@@ -186,8 +186,8 @@ Without keyboard and mouse sharing (no input hooks), for PCs where they aren't a
 ```powershell
 cargo build --release --no-default-features
 ```
-The program is `target\release\HomeKVM.exe`. It starts hidden in the tray; click the tray
-icon to open the window. Closing the window keeps it in the tray. Quit from the tray menu.
+The program is `target\release\HomeKVM.exe`. The first time it runs, its window opens;
+after that it starts hidden in the tray, and the tray icon opens the window. Closing the window keeps it in the tray. Quit from the tray menu.
 
 Development builds (`cargo run`) never register themselves to start at sign-in.
 For development, `HOMEKVM_PROFILE=b` runs a second, separate copy on the same PC (debug

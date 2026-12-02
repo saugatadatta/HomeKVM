@@ -82,6 +82,7 @@ fn main() {
     }
 
     let cfg = config::load();
+    let first_run = config::first_run();
     if let Err(e) = autostart::apply(cfg.start_at_login) {
         autostart::remember_error(format!("Start when I sign in: {e}"));
     }
@@ -113,7 +114,8 @@ fn main() {
             .with_inner_size([WINDOW_WIDTH, 640.0])
             .with_resizable(false)
             .with_maximize_button(false)
-            // Always start in the tray; the window opens from the tray icon.
+            // Start in the tray; the window opens from the tray icon. The very first
+            // start opens it right away (see below).
             .with_visible(false)
             .with_icon(icon::window_icon()),
         ..Default::default()
@@ -124,6 +126,12 @@ fn main() {
         options,
         Box::new(move |cc| {
             win::register_main_window(cc);
+            if first_run {
+                // Just installed: open the window, so the new user sees HomeKVM. Saving the
+                // settings now makes the next starts go to the tray as usual.
+                win::show_main_window();
+                let _ = config::save(&cfg);
+            }
             Ok(Box::new(ui::App::new(&cc.egui_ctx, cfg, shared, tray, net)))
         }),
     );

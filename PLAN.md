@@ -44,7 +44,7 @@ controlled by another PC, so you choose the server by choosing where you sit.
   device in the middle can make the codes match (see `src/tls.rs`).
 - Settings: clipboard text, images, files, start at login, edge delay. Advanced (collapsed):
   the size up to which copied files paste as real files.
-- Tray first: the app always starts hidden in the tray, both at sign-in and when launched by hand.
+- Tray first: the app starts hidden in the tray, both at sign-in and when launched by hand. The one exception is the very first start (no settings saved yet), which opens the window so a new user sees it.
   The window opens only from the tray icon (click it or choose Open). Closing or minimizing the
   window sends it back to the tray. Only Quit in the tray menu exits.
 - Tray icon has a colored status dot:

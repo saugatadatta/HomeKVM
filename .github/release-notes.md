@@ -1,6 +1,7 @@
 One keyboard and mouse across your Windows PCs, with a shared clipboard for text, images
-and files. Download **HomeKVM.exe** below and run it on each PC. It starts in the tray;
-click the tray icon to open it, then click Pair on both PCs and check the 6-digit code.
+and files. Download **HomeKVM.exe** below and run it on each PC. The first time, its
+window opens; after that it starts in the tray (click the tray icon to open it). Click Pair
+on both PCs and check the 6-digit code.
 
 **Not code-signed yet.** Windows SmartScreen will show "Windows protected your PC" the
 first time: choose **More info**, then **Run anyway**. Because the app shares the keyboard

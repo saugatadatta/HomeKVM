@@ -113,15 +113,27 @@ fn path() -> Option<PathBuf> {
 static PROBLEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// config.toml couldn't be opened at start: it isn't written over this time.
 static READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// There was no config.toml at start: HomeKVM runs for the first time on this PC.
+static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn load_problem() -> Option<String> {
     PROBLEM.get().cloned()
+}
+
+/// True when `load` found no settings file: the very first start on this PC (or for this
+/// Windows account). A damaged or unreadable file doesn't count.
+pub fn first_run() -> bool {
+    FIRST_RUN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub fn load() -> Config {
     use crate::files::Loaded;
     let saved: Option<Config> = match path().map(|p| crate::files::read_toml(&p)) {
         Some(Loaded::Read(cfg)) => Some(cfg),
+        Some(Loaded::Missing) => {
+            FIRST_RUN.store(true, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
         Some(Loaded::Damaged { kept }) => {
             let copy = kept.map(|k| format!(" (a copy is in {})", k.display())).unwrap_or_default();
             let _ = PROBLEM.set(format!("The settings couldn't be read, so they started over{copy}."));
