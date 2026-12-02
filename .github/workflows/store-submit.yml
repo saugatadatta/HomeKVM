@@ -1,0 +1,61 @@
+# Sends the Store package of a release that's already tagged to the Microsoft Store. The
+# release workflow does this by itself for every version tag; run this by hand (Actions →
+# Store submit → Run workflow) when that step failed and the tag can't be built again.
+name: Store submit
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag, for example v0.11.1"
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  store:
+    runs-on: windows-latest
+    environment: store
+    steps:
+      - name: Download the tag's Store package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "'$env:TAG' isn't a release tag like v0.11.1" }
+          $sha = gh api "repos/$env:REPO/commits/$env:TAG" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "There's no tag $env:TAG" }
+          $run = gh run list --repo $env:REPO --workflow build.yml --commit $sha --event push --status success --json databaseId,headBranch --jq "[.[] | select(.headBranch == \`"$env:TAG\`")][0].databaseId"
+          if (-not $run) {
+            # The release job may have succeeded while the Store step failed.
+            $run = gh run list --repo $env:REPO --workflow build.yml --commit $sha --event push --json databaseId,headBranch --jq "[.[] | select(.headBranch == \`"$env:TAG\`")][0].databaseId"
+          }
+          if (-not $run) { throw "No release build found for $env:TAG" }
+          gh run download $run --repo $env:REPO --name "HomeKVM-store-release-$sha" --dir store-out
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't download the Store package of run $run" }
+
+      - name: Set up the Microsoft Store CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+
+      - name: Submit to the Microsoft Store
+        shell: pwsh
+        env:
+          TENANT_ID: ${{ secrets.PARTNER_CENTER_TENANT_ID }}
+          SELLER_ID: ${{ secrets.PARTNER_CENTER_SELLER_ID }}
+          CLIENT_ID: ${{ secrets.PARTNER_CENTER_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.PARTNER_CENTER_CLIENT_SECRET }}
+          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          if (-not $env:PRODUCT_ID) { throw "The repository variable MSSTORE_PRODUCT_ID isn't set" }
+          msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't sign in to Partner Center" }
+          $package = @(Get-ChildItem store-out -Recurse -Filter *.msixupload)
+          if ($package.Count -ne 1) { throw "Expected one .msixupload, found $($package.Count)" }
+          # Given the package file itself, msstore starts a new submission from the last
+          # published one (same listing and notes), uploads it and sends it to certification.
+          msstore publish $package[0].FullName --appId $env:PRODUCT_ID
+          if ($LASTEXITCODE -ne 0) { throw "The Store submission failed" }

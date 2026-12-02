@@ -304,7 +304,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Couldn't sign in to Partner Center" }
           $package = @(Get-ChildItem store-out -Filter *.msixupload)
           if ($package.Count -ne 1) { throw "Expected one .msixupload, found $($package.Count)" }
-          # Starts a new submission from the last published one (same listing and notes),
-          # uploads the package and sends it to certification.
-          msstore publish store-out --inputFile $package[0].FullName --appId $env:PRODUCT_ID
+          # Given the package file itself, msstore starts a new submission from the last
+          # published one (same listing and notes), uploads it and sends it to certification.
+          # If this step fails, the Store submit workflow sends a tag's package again.
+          msstore publish $package[0].FullName --appId $env:PRODUCT_ID
           if ($LASTEXITCODE -ne 0) { throw "The Store submission failed" }

@@ -105,7 +105,9 @@ submission in Partner Center:
 After it passes certification, every new version tag submits automatically (once the
 secrets and `MSSTORE_PRODUCT_ID` are set). A tag's submission goes straight to
 certification with the listing and notes of the last published submission; the Store
-publishes it when it passes.
+publishes it when it passes. If a tag's Store step fails, run **Store submit** (Actions →
+Store submit → Run workflow) with the tag, for example `v0.11.1`: it sends that release's
+Store package without building it again.
 
 ## The Store listing
 HomeKVM is listed as **HomeKVM** (Store ID `9P4H0H9835CN`, publisher **iAmSaugata**). The
