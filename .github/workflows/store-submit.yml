@@ -29,11 +29,8 @@ jobs:
           if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "'$env:TAG' isn't a release tag like v0.11.1" }
           $sha = gh api "repos/$env:REPO/commits/$env:TAG" --jq .sha
           if ($LASTEXITCODE -ne 0 -or -not $sha) { throw "There's no tag $env:TAG" }
-          $run = gh run list --repo $env:REPO --workflow build.yml --commit $sha --event push --status success --json databaseId,headBranch --jq "[.[] | select(.headBranch == \`"$env:TAG\`")][0].databaseId"
-          if (-not $run) {
-            # The release job may have succeeded while the Store step failed.
-            $run = gh run list --repo $env:REPO --workflow build.yml --commit $sha --event push --json databaseId,headBranch --jq "[.[] | select(.headBranch == \`"$env:TAG\`")][0].databaseId"
-          }
+          # The tag's release build (its Store step may have failed; the package is still there).
+          $run = gh run list --repo $env:REPO --workflow build.yml --branch $env:TAG --commit $sha --event push --limit 1 --json databaseId --jq '.[0].databaseId'
           if (-not $run) { throw "No release build found for $env:TAG" }
           gh run download $run --repo $env:REPO --name "HomeKVM-store-release-$sha" --dir store-out
           if ($LASTEXITCODE -ne 0) { throw "Couldn't download the Store package of run $run" }
