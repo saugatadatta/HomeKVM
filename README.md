@@ -8,7 +8,7 @@ Use one keyboard and mouse across your home PCs. HomeKVM also shares the clipboa
 can copy files from one PC to another with copy and paste. It's one small Rust app, the same on
 every PC. It runs in the tray without admin rights, and only PCs you pair can connect.
 
-<a href="https://apps.microsoft.com/detail/9P4H0H9835CN?referrer=appbadge&mode=direct">
+<a href="https://apps.microsoft.com/detail/9P4H0H9835CN?referrer=appbadge">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg">
     <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get HomeKVM from the Microsoft Store" width="200">
@@ -72,7 +72,7 @@ These are the Microsoft Store screenshots, made from a dev build with sample PCs
   2026-12-02, starting with 0.11.0 (see [STORE.md](STORE.md)).
 
 ## Download
-<a href="https://apps.microsoft.com/detail/9P4H0H9835CN?referrer=appbadge&mode=direct">
+<a href="https://apps.microsoft.com/detail/9P4H0H9835CN?referrer=appbadge">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg">
     <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Get HomeKVM from the Microsoft Store" width="200">
