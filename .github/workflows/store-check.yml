@@ -1,7 +1,7 @@
 # Checks the Microsoft Store setup without changing anything: signs in to Partner Center
-# with the secrets of the "store" environment and reads the app's details and its latest
-# submission. Run it by hand (Actions → Store check → Run workflow) after setting or
-# renewing the secrets; see STORE.md.
+# with the secrets of the "store" environment and reads the app's details, which include its
+# last published submission and any submission still in progress. Run it by hand
+# (Actions → Store check → Run workflow) after setting or renewing the secrets; see STORE.md.
 name: Store check
 
 on:
@@ -34,8 +34,8 @@ jobs:
           }
           msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
           if ($LASTEXITCODE -ne 0) { throw "Couldn't sign in to Partner Center" }
+          # (msstore submission status fails when no submission is in progress, so the
+          # check doesn't use it.)
           msstore apps get $env:PRODUCT_ID
           if ($LASTEXITCODE -ne 0) { throw "Couldn't read the app $env:PRODUCT_ID" }
-          msstore submission status $env:PRODUCT_ID
-          if ($LASTEXITCODE -ne 0) { throw "Couldn't read the app's submission status" }
           Write-Output "The Store setup works."

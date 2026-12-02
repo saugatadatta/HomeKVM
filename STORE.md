@@ -83,7 +83,8 @@ shown on the same page. Setting this one switches on automatic submission.
 | `PARTNER_CENTER_SELLER_ID` | Seller ID, under Account settings → Legal info |
 
 4. Check them: run the **Store check** workflow (Actions → Store check → Run workflow). It
-   signs in and reads the app's details and submission status; it changes nothing.
+   signs in and reads the app's details, with its last published submission; it changes
+   nothing.
 5. Then set the repository variable **`MSSTORE_PRODUCT_ID`** to `9P4H0H9835CN`. From the
    next version tag on, the release workflow submits the Store package by itself.
 
