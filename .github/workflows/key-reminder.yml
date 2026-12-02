@@ -1,0 +1,54 @@
+# Reminds the maintainer to renew the Partner Center key before it expires: from a month
+# before the date in the repository variable MSSTORE_KEY_EXPIRES (YYYY-MM-DD), it opens an
+# issue assigned to the repository owner, once. After renewing the key, set the variable to
+# the new key's date (see STORE.md). Run it by hand to see how many days are left.
+name: Key reminder
+
+on:
+  schedule:
+    - cron: "0 6 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open an issue a month before the key expires
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          EXPIRES: ${{ vars.MSSTORE_KEY_EXPIRES }}
+        run: |
+          if [ -z "$EXPIRES" ]; then
+            echo "MSSTORE_KEY_EXPIRES isn't set: nothing to check."
+            exit 0
+          fi
+          expires=$(date -u -d "$EXPIRES" +%s) || { echo "::error::MSSTORE_KEY_EXPIRES isn't a date: $EXPIRES"; exit 1; }
+          days=$(( (expires - $(date -u +%s)) / 86400 ))
+          echo "The Partner Center key expires on $EXPIRES: $days days left."
+          if [ "$days" -gt 31 ]; then
+            exit 0
+          fi
+          title="Renew the Partner Center key (expires $EXPIRES)"
+          open=$(gh issue list --repo "$REPO" --state all --search "in:title \"$title\"" --json number --jq length)
+          if [ "$open" -gt 0 ]; then
+            echo "The reminder issue already exists."
+            exit 0
+          fi
+          body=$(cat <<EOF
+          The key that lets the release workflow submit HomeKVM to the Microsoft Store expires on **$EXPIRES** ($days days from when this issue was opened). After that, the Store step of a release fails at "Couldn't sign in to Partner Center"; GitHub releases keep working.
+
+          To renew it:
+          1. Partner Center → Account settings → User management → Microsoft Entra applications → the HomeKVM GitHub Actions app → **Add new key**. Copy the key right away.
+          2. \`gh secret set PARTNER_CENTER_CLIENT_SECRET --env store\` and paste it.
+          3. Actions → **Store check** → Run workflow.
+          4. Set the repository variable \`MSSTORE_KEY_EXPIRES\` to the new key's expiry date, and delete the old key in Partner Center.
+
+          See STORE.md for the details.
+          EOF
+          )
+          gh issue create --repo "$REPO" --title "$title" --assignee "$OWNER" --body "$body"

@@ -87,6 +87,11 @@ shown on the same page. Setting this one switches on automatic submission.
    nothing.
 5. Then set the repository variable **`MSSTORE_PRODUCT_ID`** to `9P4H0H9835CN`. From the
    next version tag on, the release workflow submits the Store package by itself.
+6. Set the repository variable **`MSSTORE_KEY_EXPIRES`** to the key's expiry date
+   (`YYYY-MM-DD`, shown next to the key in Partner Center). The **Key reminder** workflow
+   opens an issue a month before that date. To renew: add a new key to the same app, set
+   `PARTNER_CENTER_CLIENT_SECRET` again, run Store check, update `MSSTORE_KEY_EXPIRES`, and
+   delete the old key.
 
 ### 4. The first submission (once, by hand)
 The Store needs the listing details once before automation can take over. Create the first
