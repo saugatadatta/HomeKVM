@@ -36,7 +36,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "io-util"] }
 toml = "1.2"
-tray-icon = "0.27"
+tray-icon = "0.28"
 # COM objects for pasting files (IDataObject, IStream); see vfiles.rs.
 windows-core = "0.62"
 # IVectorView and the async operations of the Store and startup task APIs live in these
