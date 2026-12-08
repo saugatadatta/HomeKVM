@@ -7,6 +7,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # windows-collections has to use the same Windows bindings (windows-core) as eframe
+      # and winit; 0.101 doesn't build with theirs (PR #15). Remove this once they move up.
+      - dependency-name: windows-collections
+        versions: [">= 0.4"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
