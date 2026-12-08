@@ -3,6 +3,29 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [0.12.0]
+
+### Added
+- Windows doesn't let HomeKVM type or click in apps that run as administrator (an
+  administrator Command Prompt, for one). Until now those keys just disappeared. Now a
+  small notice on that PC's screen says so: use that PC's own keyboard and mouse for that
+  window. It shows once per window each time control comes over, never takes the
+  keyboard from the window in front, and hides itself after 15 seconds. "Don't show this
+  again" turns these notices off.
+- On the PC you sit at: when a window that runs as administrator has the keyboard, the
+  mouse can't move to the next PC. A notice now says so, and to click another window
+  first.
+- Diagnostics: on the PC you sit at, the Keys line says when keys went into an
+  administrator window on the other PC and weren't typed (needs 0.12 on both PCs).
+
+### Fixed
+- Microsoft Store version: the taskbar icon no longer sits on a blue square; it shows on
+  its own, like the GitHub version's.
+
+### Changed
+- Newer libraries: the window (egui 0.38), the tray icon (tray-icon 0.28), encryption
+  (rustls 0.23.47) and finding PCs on the network (mdns-sd 0.22.1).
+
 ## [0.11.1]
 
 ### Changed

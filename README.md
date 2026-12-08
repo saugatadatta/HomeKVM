@@ -74,6 +74,9 @@ These are the Microsoft Store screenshots, made from a dev build with sample PCs
 - **0.11.0** is a security release (see the [changelog](CHANGELOG.md) and
   [SECURITY.md](SECURITY.md)). Pairing a new PC needs 0.11 or later on both PCs. Keyboard and
   mouse sharing has been used on two PCs since 0.10.1.
+- **Administrator windows:** Windows doesn't let HomeKVM type or click in apps that run as
+  administrator (an administrator Command Prompt, for one). Use that PC's own keyboard and
+  mouse for them; from 0.12.0 on, HomeKVM shows a notice when it happens.
 - **Code signing:** applied for with SignPath Foundation (see [SIGNING.md](SIGNING.md)).
   Until it's approved, releases aren't code-signed; updates are still signed with HomeKVM's
   own release key.

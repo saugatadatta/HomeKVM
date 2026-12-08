@@ -16,6 +16,7 @@ mod identity;
 mod input;
 mod menu_icons;
 mod net;
+mod notice;
 mod peers;
 mod profile;
 mod proto;

@@ -870,6 +870,10 @@ impl eframe::App for App {
         }
         self.hide_instead_of_close(ctx);
         self.view = if store_demo() { demo::view() } else { self.shared.net() };
+        // "Don't show this again" on an administrator-window notice: keep it.
+        if crate::notice::take_turned_off() {
+            self.cfg.admin_notice = false;
+        }
         apply_settings(&self.cfg, &self.attached);
         // Tell paired PCs when this PC starts or stops sharing its keyboard and mouse.
         let sharing = shares_input(&self.cfg, &self.attached);
@@ -970,6 +974,7 @@ pub fn shares_input(cfg: &Config, attached: &Attached) -> bool {
 pub fn apply_settings(cfg: &Config, attached: &Attached) {
     crate::input::set_enabled(cfg.share_input.unwrap_or(attached.suggests_sharing()));
     crate::input::set_edge_delay(cfg.edge_delay);
+    crate::notice::set_enabled(cfg.admin_notice);
     crate::clipboard::set_options(cfg.clipboard_text, cfg.clipboard_images, cfg.send_files, cfg.real_file_limit_mb);
 }
 
@@ -1700,7 +1705,14 @@ fn diagnostics(view: &NetView) -> Vec<(Health, &'static str, String)> {
         return demo::diagnostics();
     }
     let (hooks_h, hooks) = crate::input::diag::hooks_row();
-    let (keys_h, keys) = crate::input::diag::keys_row();
+    let (mut keys_h, mut keys) = crate::input::diag::keys_row();
+    // The PC this one controlled typed some keys into an administrator window, where
+    // Windows dropped them (unless keys are blocked here, which says more).
+    if let (Some((name, n)), false) = (&view.admin_window, keys_h == Health::Failed) {
+        keys_h = Health::Waiting;
+        let (count, verb) = if *n == 1 { ("1 key".to_string(), "was") } else { (format!("{n} keys"), "were") };
+        keys = format!("{name}: {count} went to an administrator window and {verb}n't typed");
+    }
     let (sent_h, sent) = activity::copy_sent_row();
     let (got_h, got) = activity::copy_got_row();
     let (files_h, files) = activity::files_row();
@@ -1798,7 +1810,7 @@ mod snapshot {
 
     fn image_pixels(image: &ImageData) -> (Vec<Color32>, [usize; 2]) {
         match image {
-            ImageData::Color(c) => (c.pixels.clone(), c.size),
+            ImageData::Color(c) => (c.pixels().to_vec(), c.resolution()),
             }
     }
 

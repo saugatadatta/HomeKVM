@@ -20,7 +20,8 @@
 use crate::config::Layout;
 use crate::identity::{self, Identity};
 use crate::clipboard::{self, Clip};
-use crate::input::{self, Local};
+use crate::input::{self, Landed, Local};
+use crate::notice::{self, Notice};
 use crate::peers::{self, Paired};
 use crate::proto::{self, Edge, Msg};
 use crate::state::{NetView, PairingView, PeerView, Shared};
@@ -328,7 +329,21 @@ struct Inner {
     control: Option<Control>,
     /// Another PC controls this one right now.
     controlled_by: Option<String>,
+    /// While controlled: keys typed into administrator windows this visit, how many the
+    /// controller was last told, and when.
+    admin_keys: u32,
+    admin_reported: u32,
+    admin_sent: Option<Instant>,
+    /// While controlling: a PC said keys went into an administrator window there (its ID
+    /// and how many).
+    admin_note: Option<(String, u32)>,
+    /// The "can't move yet" notice was shown; again only after control has moved.
+    blocked_noticed: bool,
 }
+
+/// The controller hears about keys going into an administrator window at most this often
+/// (the count catches up with the next key).
+const ADMIN_REPORT_EVERY: Duration = Duration::from_secs(1);
 
 /// Which PC gets this PC's input, and where it sits in the row: 1 is next to this PC
 /// on the right, -1 on the left, and so on outward.
@@ -471,6 +486,43 @@ impl Inner {
         }
         if self.controlled_by.as_deref() == Some(id) {
             self.end_controlled();
+        }
+    }
+
+    /// A key or click from `id` was replayed here. Windows drops it in a window that runs
+    /// as administrator: show the notice (once per window each visit) and tell `id`.
+    fn landed(&mut self, id: &str, landed: Landed, key_down: bool) {
+        match landed {
+            Landed::Here => {
+                if key_down && self.admin_reported > 0 {
+                    self.admin_keys = 0;
+                    self.admin_reported = 0;
+                    self.send(id, Msg::AdminWindow { keys: 0 });
+                }
+            }
+            Landed::Admin { window } => {
+                if let Some(window) = window {
+                    notice::show(Notice::typing(&window, &self.name_of(id)));
+                }
+                if key_down {
+                    self.admin_keys += 1;
+                    let due = self.admin_sent.is_none_or(|t| t.elapsed() >= ADMIN_REPORT_EVERY);
+                    if self.admin_reported == 0 || due {
+                        self.send(id, Msg::AdminWindow { keys: self.admin_keys });
+                        self.admin_reported = self.admin_keys;
+                        self.admin_sent = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    /// This PC's keyboard and mouse now control `id`: a new visit there, and the notices
+    /// may show again.
+    fn new_visit(&mut self, id: &str) {
+        self.blocked_noticed = false;
+        if self.admin_note.as_ref().is_some_and(|(n, _)| n == id) {
+            self.admin_note = None;
         }
     }
 
@@ -635,6 +687,7 @@ impl Net {
                 controlled_by: inner.controlled_by.as_ref().map(|id| inner.name_of(id)),
                 controlling_id: inner.control.as_ref().map(|c| c.target.clone()),
                 controlled_by_id: inner.controlled_by.clone(),
+                admin_window: inner.admin_note.as_ref().map(|(id, keys)| (inner.name_of(id), *keys)),
             }
         };
         self.shared.set_net(view);
@@ -1414,11 +1467,15 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                 inner.send(id, Msg::Overflow { dir: edge.dir() as i8, y, vertical: false });
             }
         }
-        Msg::Button { b, down } if from_controller => input::inject_button(b, down),
+        Msg::Button { b, down } if from_controller => {
+            let landed = input::inject_button(b, down);
+            inner.landed(id, landed, false);
+        }
         Msg::Wheel { d, h } if from_controller => input::inject_wheel(d, h),
         Msg::Key { vk, sc, ext, down } if from_controller => {
             input::diag::key_received();
-            input::inject_key(vk, sc, ext, down)
+            let landed = input::inject_key(vk, sc, ext, down);
+            inner.landed(id, landed, down);
         }
         Msg::Key { .. } => input::diag::key_ignored(),
         Msg::Move { .. } | Msg::Button { .. } | Msg::Wheel { .. } => {}
@@ -1436,6 +1493,7 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                     inner.end_controlled();
                 }
                 inner.controlled_by = Some(id.to_string());
+                (inner.admin_keys, inner.admin_reported, inner.admin_sent) = (0, 0, None);
                 input::set_controlled(true);
                 input::inject_enter(edge, y);
                 changed = true;
@@ -1461,6 +1519,7 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                 inner.send(id, Msg::Leave);
                 let edge = if dir > 0 { Edge::Left } else { Edge::Right };
                 inner.send(&next, Msg::Enter { edge, y });
+                inner.new_visit(&next);
                 inner.control = Some(Control { target: next, at: pos });
                 changed = true;
             }
@@ -1472,6 +1531,14 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                 changed = true;
             }
         }
+        Msg::AdminWindow { keys } if trusted => {
+            let note = (keys > 0).then(|| (id.to_string(), keys));
+            if note.is_some() || inner.admin_note.as_ref().is_some_and(|(n, _)| n == id) {
+                inner.admin_note = note;
+                changed = true;
+            }
+        }
+        Msg::AdminWindow { .. } => {}
         other => return Some(other),
     }
     drop(inner);
@@ -1538,6 +1605,7 @@ fn on_local(net: &Arc<Net>, event: Local) {
             let at = edge.dir();
             let next = peer_at(&net.shared.layout(), at).filter(|id| inner.online(id));
             if let (false, Some(id)) = (busy, next) {
+                inner.new_visit(&id);
                 inner.control = Some(Control { target: id.clone(), at });
                 input::capture();
                 // Leaving through this screen's right edge arrives through the other's left.
@@ -1556,6 +1624,18 @@ fn on_local(net: &Arc<Net>, event: Local) {
                 inner.send(&id, Msg::TakeOver);
                 inner.end_controlled();
                 changed = true;
+            }
+        }
+        Local::Blocked { edge } => {
+            // An administrator window here has the keyboard, so control can't move: say
+            // so once (until control has moved), if a PC is there to move to.
+            let to = match edge {
+                Some(edge) => peer_at(&net.shared.layout(), edge.dir()).filter(|id| inner.online(id)),
+                None => target.clone(),
+            };
+            if let (Some(to), false) = (to, inner.blocked_noticed) {
+                inner.blocked_noticed = true;
+                notice::show(Notice::moving(&input::blocked_window(), &inner.name_of(&to)));
             }
         }
         Local::Activity => {

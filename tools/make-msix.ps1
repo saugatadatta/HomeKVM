@@ -23,6 +23,20 @@ $manifest = (Get-Content packaging/AppxManifest.xml -Raw).
 Set-Content "$layout/AppxManifest.xml" $manifest -Encoding utf8
 $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
     Sort-Object FullName -Descending | Select-Object -First 1
+$makepri = Join-Path $makeappx.DirectoryName "makepri.exe"
+# resources.pri tells Windows which image to use at which size, including the "unplated"
+# taskbar icons (transparent, without the accent-colored square behind them).
+$priConfig = "target/priconfig.xml"
+& $makepri createconfig /cf $priConfig /dq lang-en-US /pv 10.0.0 /o
+if ($LASTEXITCODE -ne 0) { throw "makepri couldn't make its configuration" }
+& $makepri new /pr $layout /cf $priConfig /mn "$layout/AppxManifest.xml" /of "$layout/resources.pri" /o
+if ($LASTEXITCODE -ne 0) { throw "makepri couldn't index the images" }
+& $makepri dump /if "$layout/resources.pri" /of "target/resources-dump.xml" /o
+if ($LASTEXITCODE -ne 0) { throw "makepri couldn't read resources.pri back" }
+if (-not (Select-String -Path "target/resources-dump.xml" -Pattern "altform-unplated" -Quiet)) {
+    throw "resources.pri doesn't list the unplated taskbar icons"
+}
+"resources.pri lists the unplated taskbar icons."
 & $makeappx.FullName pack /d $layout /p "$Out/HomeKVM-$Version.msix" /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx couldn't build the package" }
 # Partner Center takes an .msixupload: a zip holding the .msix.

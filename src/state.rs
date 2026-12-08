@@ -102,6 +102,9 @@ pub struct NetView {
     /// The same two, by ID.
     pub controlling_id: Option<String>,
     pub controlled_by_id: Option<String>,
+    /// A PC this one controlled said keys went into a window there that runs as
+    /// administrator, and weren't typed: its name and how many.
+    pub admin_window: Option<(String, u32)>,
 }
 
 impl NetView {

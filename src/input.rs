@@ -37,6 +37,32 @@ pub enum Local {
     Release,
     /// This PC's own keyboard or mouse was used while another PC controlled it.
     Activity,
+    /// Control couldn't move: a window that runs as administrator has the keyboard here
+    /// (its title is in [`blocked_window`]). `edge` is the edge the mouse pushed at, or
+    /// None when control had just been given to the PC there.
+    Blocked { edge: Option<crate::proto::Edge> },
+}
+
+/// Where a replayed key or click went.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "input"), allow(dead_code))]
+pub enum Landed {
+    Here,
+    /// Into a window that runs as administrator, so Windows dropped it. `window` is that
+    /// window's title the first time during this visit, for the notice.
+    Admin { window: Option<String> },
+}
+
+static BLOCKED_WINDOW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The title of the administrator window that last kept control from moving.
+pub fn blocked_window() -> String {
+    BLOCKED_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg_attr(not(feature = "input"), allow(dead_code))]
+fn set_blocked_window(title: String) {
+    *BLOCKED_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = title;
 }
 
 #[cfg(feature = "input")]
@@ -68,6 +94,8 @@ pub mod diag {
     static RECEIVED: AtomicU64 = AtomicU64::new(0);
     static IGNORED: AtomicU64 = AtomicU64::new(0);
     static TYPED: AtomicU64 = AtomicU64::new(0);
+    /// Keys replayed into windows that run as administrator, which Windows dropped.
+    static INTO_ADMIN: AtomicU64 = AtomicU64::new(0);
     static FAILED: AtomicU64 = AtomicU64::new(0);
     static LAST_ERROR: AtomicU64 = AtomicU64::new(0);
 
@@ -83,6 +111,10 @@ pub mod diag {
     }
     pub fn key_ignored() {
         IGNORED.fetch_add(1, Relaxed);
+    }
+    #[cfg_attr(not(feature = "input"), allow(dead_code))]
+    pub fn key_into_admin() {
+        INTO_ADMIN.fetch_add(1, Relaxed);
     }
     #[cfg_attr(not(feature = "input"), allow(dead_code))]
     pub fn key_typed(ok: bool, error: u32) {
@@ -133,6 +165,10 @@ pub mod diag {
         if ignored > 0 {
             keys.push_str(&format!(" · ignored {ignored}"));
         }
+        let into_admin = INTO_ADMIN.load(Relaxed);
+        if into_admin > 0 {
+            keys.push_str(&format!(" · {into_admin} into administrator windows"));
+        }
         if KEYS_BLOCKED.load(Relaxed) {
             return (
                 Health::Failed,
@@ -159,7 +195,7 @@ fn send(ev: Local) {
 
 #[cfg(feature = "input")]
 mod real {
-    use super::{send, Local, TX};
+    use super::{send, set_blocked_window, Landed, Local, TX};
     use crate::proto::Edge;
     use std::cell::RefCell;
     use std::collections::{HashSet, VecDeque};
@@ -186,8 +222,8 @@ mod real {
     use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, WM_KEYUP,
-        WM_SYSKEYUP,
+        GetAncestor, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+        SetForegroundWindow, WindowFromPoint, GA_ROOT, WM_KEYUP, WM_SYSKEYUP,
         GetSystemMetrics, PeekMessageW, PostThreadMessageW, RegisterClassW, SetCursorPos, SetLayeredWindowAttributes,
         SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
         HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG,
@@ -451,6 +487,8 @@ mod real {
             }
             PREVIOUS_FOREGROUND.store(0, SeqCst);
             CAPTURED.store(false, SeqCst);
+            set_blocked_window(window_title(front));
+            send(Local::Blocked { edge: None });
             send(Local::Release);
             return;
         }
@@ -490,6 +528,13 @@ mod real {
         let result = elevated(process).unwrap_or(true);
         CloseHandle(process);
         result
+    }
+
+    /// A window's title ("Administrator: Command Prompt", say).
+    unsafe fn window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
     /// Whether a process runs elevated; None if its token can't be read.
@@ -689,6 +734,8 @@ mod real {
                 let front = unsafe { GetForegroundWindow() };
                 if !front.is_null() && unsafe { runs_higher(front) } {
                     super::diag::KEYS_BLOCKED.store(true, SeqCst);
+                    set_blocked_window(unsafe { window_title(front) });
+                    send(Local::Blocked { edge: Some(edge) });
                     self.edge_since = None;
                     self.cooldown = Some(now + BLOCKED_COOLDOWN);
                     return;
@@ -774,6 +821,10 @@ mod real {
         /// Keys and buttons pressed by us and not yet released.
         keys: HashSet<(u16, u16, bool)>,
         buttons: HashSet<u8>,
+        /// The last window checked for running as administrator, and the answer.
+        checked: (usize, bool),
+        /// Administrator windows already told about during this visit.
+        noticed: HashSet<usize>,
     }
 
     static TARGET: Mutex<Option<Target>> = Mutex::new(None);
@@ -793,7 +844,14 @@ mod real {
             Edge::Right => (l + w) as f64 - 2.0,
         };
         let y = t as f64 + along * (h - 1) as f64;
-        *target() = Some(Target { x, y, keys: HashSet::new(), buttons: HashSet::new() });
+        *target() = Some(Target {
+            x,
+            y,
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            checked: (0, false),
+            noticed: HashSet::new(),
+        });
         move_to(x, y);
     }
 
@@ -821,7 +879,14 @@ mod real {
         over.map(|edge| (edge, ((y - min_y) / (h - 1) as f64) as f32))
     }
 
-    pub fn inject_button(b: u8, down: bool) {
+    pub fn inject_button(b: u8, down: bool) -> Landed {
+        // A click goes to the window under the cursor.
+        let landed = if down {
+            let at = target().as_ref().map(|tg| POINT { x: tg.x as i32, y: tg.y as i32 });
+            at.map_or(Landed::Here, |p| landing(unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) }))
+        } else {
+            Landed::Here
+        };
         let (flag, data) = match (b, down) {
             (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (1, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -833,7 +898,7 @@ mod real {
             (4, false) => (MOUSEEVENTF_XUP, 1),
             (5, true) => (MOUSEEVENTF_XDOWN, 2),
             (5, false) => (MOUSEEVENTF_XUP, 2),
-            _ => return,
+            _ => return Landed::Here,
         };
         if let Some(tg) = target().as_mut() {
             if down {
@@ -843,13 +908,19 @@ mod real {
             }
         }
         mouse(0, 0, data, flag);
+        landed
     }
 
     pub fn inject_wheel(d: i32, h: bool) {
         mouse(0, 0, d, if h { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL });
     }
 
-    pub fn inject_key(vk: u16, sc: u16, ext: bool, down: bool) {
+    pub fn inject_key(vk: u16, sc: u16, ext: bool, down: bool) -> Landed {
+        // Keys go to the window in front.
+        let landed = if down { landing(unsafe { GetForegroundWindow() }) } else { Landed::Here };
+        if landed != Landed::Here {
+            super::diag::key_into_admin();
+        }
         if let Some(tg) = target().as_mut() {
             if down {
                 tg.keys.insert((vk, sc, ext));
@@ -858,6 +929,31 @@ mod real {
             }
         }
         key(vk, sc, ext, down);
+        landed
+    }
+
+    /// Where replayed input into `hwnd` goes. Windows drops it in a window that runs as
+    /// administrator while HomeKVM doesn't: say so, rather than lose it without a word.
+    fn landing(hwnd: HWND) -> Landed {
+        if hwnd.is_null() {
+            return Landed::Here;
+        }
+        let key = hwnd as usize;
+        let mut guard = target();
+        let Some(tg) = guard.as_mut() else { return Landed::Here };
+        let admin = if tg.checked.0 == key {
+            tg.checked.1
+        } else {
+            let admin = unsafe { runs_higher(hwnd) };
+            tg.checked = (key, admin);
+            admin
+        };
+        if !admin {
+            return Landed::Here;
+        }
+        let first = tg.noticed.insert(key);
+        drop(guard);
+        Landed::Admin { window: first.then(|| unsafe { window_title(hwnd) }) }
     }
 
     /// Control left: release every key and button we still hold down.
@@ -867,7 +963,7 @@ mod real {
             key(vk, sc, ext, false);
         }
         for b in tg.buttons {
-            inject_button(b, false);
+            let _ = inject_button(b, false);
         }
     }
 
@@ -922,7 +1018,7 @@ mod real {
 /// Builds without the `input` feature: no hooks, no injection.
 #[cfg(not(feature = "input"))]
 mod stub {
-    use super::{Local, TX};
+    use super::{Landed, Local, TX};
     use crate::proto::Edge;
     use tokio::sync::mpsc::UnboundedSender;
 
@@ -941,8 +1037,12 @@ mod stub {
     pub fn inject_move(_dx: i32, _dy: i32) -> Option<(Edge, f32)> {
         None
     }
-    pub fn inject_button(_b: u8, _down: bool) {}
+    pub fn inject_button(_b: u8, _down: bool) -> Landed {
+        Landed::Here
+    }
     pub fn inject_wheel(_d: i32, _h: bool) {}
-    pub fn inject_key(_vk: u16, _sc: u16, _ext: bool, _down: bool) {}
+    pub fn inject_key(_vk: u16, _sc: u16, _ext: bool, _down: bool) -> Landed {
+        Landed::Here
+    }
     pub fn inject_release_all() {}
 }

@@ -70,6 +70,10 @@ pub enum Msg {
     },
     /// Target -> controller: someone is using my own keyboard or mouse; stop sending.
     TakeOver,
+    /// Target -> controller (0.12 on): `keys` keys went into a window that runs as
+    /// administrator during this visit, and Windows dropped them; 0 once keys are typed
+    /// normally again. Older versions skip it.
+    AdminWindow { keys: u32 },
 }
 
 /// This version's protocol (see `Msg::Hello`).
@@ -247,6 +251,8 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Msg>(overflow), Ok(Msg::Overflow { vertical: true, .. })));
         let sent = serde_json::to_string(&Msg::Overflow { dir: 1, y: 0.5, vertical: false }).unwrap();
         assert!(!sent.contains("vertical"));
+        let admin = serde_json::to_string(&Msg::AdminWindow { keys: 3 }).unwrap();
+        assert_eq!(admin, r#"{"t":"admin_window","keys":3}"#);
         // A message this version doesn't know is skipped, not an error for the link.
         assert!(serde_json::from_str::<Msg>(r#"{"t":"something_new"}"#).is_err());
     }

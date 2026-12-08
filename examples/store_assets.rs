@@ -14,6 +14,16 @@ fn main() {
     for (name, size) in [("Square44x44Logo.png", 44), ("Square150x150Logo.png", 150), ("StoreLogo.png", 50)] {
         save(&out.join(name), size, size, &icon_art::draw(size, None));
     }
+    // The taskbar, Start's app list and the title bar use the app icon at these exact
+    // sizes. Without "unplated" ones, Windows puts the icon on a square in the accent
+    // color; with them it shows on its own (transparent), like the exe's icon. Packaging
+    // indexes them in resources.pri (tools/make-msix.ps1).
+    for size in [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256] {
+        let art = icon_art::draw(size, None);
+        for form in ["", "_altform-unplated", "_altform-lightunplated"] {
+            save(&out.join(format!("Square44x44Logo.targetsize-{size}{form}.png")), size, size, &art);
+        }
+    }
     // The wide tile: the icon centered on a transparent 310 x 150 canvas.
     let (w, h, icon) = (310usize, 150usize, 120usize);
     let art = icon_art::draw(icon, None);

@@ -19,6 +19,9 @@ pub struct Config {
     pub start_at_login: bool,
     /// Wait briefly at the screen edge before switching PCs.
     pub edge_delay: bool,
+    /// Show a notice when keys or clicks go to a window that runs as administrator
+    /// (off after "Don't show this again").
+    pub admin_notice: bool,
     pub layout: Layout,
 }
 
@@ -100,6 +103,7 @@ impl Default for Config {
             // Off until the user turns it on (see load()).
             start_at_login: false,
             edge_delay: false,
+            admin_notice: true,
             layout: Layout::default(),
         }
     }
@@ -169,6 +173,19 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     let p = path().ok_or("APPDATA is not set")?;
     let text = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     crate::files::write_atomic(&p, text.as_bytes())
+}
+
+/// "Don't show this again" on the administrator-window notice, saved straight away (the
+/// notice has its own thread, and the window may be hidden). Only an existing, readable
+/// settings file is changed; the window saves it too the next time it looks.
+pub fn turn_off_admin_notice() {
+    let Some(p) = path() else { return };
+    if let crate::files::Loaded::Read(mut cfg) = crate::files::read_toml::<Config>(&p) {
+        if cfg.admin_notice {
+            cfg.admin_notice = false;
+            let _ = save(&cfg);
+        }
+    }
 }
 
 #[cfg(test)]
