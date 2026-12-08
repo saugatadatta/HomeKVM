@@ -99,6 +99,9 @@ impl ClientCertVerifier for PeerCert {
     }
 }
 
+// rustls 0.23.48 marks the ring provider deprecated because ring has no post-quantum key
+// exchange. It is otherwise unchanged; moving to aws-lc-rs (which has it) is a separate step.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
