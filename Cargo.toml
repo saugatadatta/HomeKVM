@@ -42,7 +42,7 @@ windows-core = "0.62"
 # IVectorView and the async operations of the Store and startup task APIs live in these
 # since windows 0.62.
 windows-collections = "0.3"
-windows-future = "0.3"
+windows-future = "0.101"
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "Foundation",
