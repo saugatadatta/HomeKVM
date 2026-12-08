@@ -43,7 +43,7 @@ windows-core = "0.62"
 # since windows 0.62.
 windows-collections = "0.3"
 windows-future = "0.3"
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
