@@ -3,7 +3,7 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
-## [Unreleased]
+## [0.13.0]
 
 ### Added
 - PCs can sit above and below this one, not just left and right. Choose Above or Below in
