@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "io-u
 toml = "1.2"
 tray-icon = "0.28"
 # COM objects for pasting files (IDataObject, IStream); see vfiles.rs.
-windows-core = "0.62"
+windows-core = "0.101"
 # IVectorView and the async operations of the Store and startup task APIs live in these
 # since windows 0.62.
 windows-collections = "0.3"
