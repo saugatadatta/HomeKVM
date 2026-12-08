@@ -99,11 +99,11 @@ impl ClientCertVerifier for PeerCert {
     }
 }
 
-// rustls 0.23.48 marks the ring provider deprecated because ring has no post-quantum key
-// exchange. It is otherwise unchanged; moving to aws-lc-rs (which has it) is a separate step.
-#[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// aws-lc-rs, for post-quantum key exchange: X25519MLKEM768 first, then X25519 as before,
+/// so a PC still on ring (0.12 and before) connects just as it did.
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(CryptoProvider { kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519], ..default_provider() })
 }
 
 fn transport() -> Arc<quinn::TransportConfig> {
@@ -253,5 +253,76 @@ mod tests {
         assert_eq!(from_hex("zz"), None);
         assert_eq!(from_hex(&"g".repeat(64)), None);
         assert_ne!(new_nonce(), new_nonce());
+    }
+}
+
+#[cfg(test)]
+mod key_exchange_tests {
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::NamedGroup;
+    use std::sync::Arc;
+
+    /// A full TLS 1.3 handshake in memory; the key exchange both ends agreed on.
+    fn handshake(client: CryptoProvider, server: CryptoProvider) -> NamedGroup {
+        let made = rcgen::generate_simple_self_signed(vec!["homekvm".to_string()]).expect("certificate");
+        let cert = CertificateDer::from(made.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("root");
+        let sc = rustls::ServerConfig::builder_with_provider(Arc::new(server))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("server versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server cert");
+        let cc = rustls::ClientConfig::builder_with_provider(Arc::new(client))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("client versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c = rustls::ClientConnection::new(Arc::new(cc), "homekvm".try_into().expect("name")).expect("client");
+        let mut s = rustls::ServerConnection::new(Arc::new(sc)).expect("server");
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).expect("client write");
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).expect("server read");
+            }
+            s.process_new_packets().expect("server handshake");
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).expect("server write");
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).expect("client read");
+            }
+            c.process_new_packets().expect("client handshake");
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!c.is_handshaking() && !s.is_handshaking(), "handshake didn't finish");
+        let group = c.negotiated_key_exchange_group().expect("client group").name();
+        assert_eq!(group, s.negotiated_key_exchange_group().expect("server group").name());
+        group
+    }
+
+    /// Two new PCs use post-quantum key exchange; with a PC still on ring (0.12 and
+    /// before), either way round, they agree on X25519 as today.
+    #[test]
+    fn old_and_new_pcs_agree() {
+        #[allow(deprecated)]
+        let ring = rustls::crypto::ring::default_provider;
+        let new = || CryptoProvider::clone(&super::provider());
+        assert_eq!(handshake(new(), new()), NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(new(), ring()), NamedGroup::X25519);
+        assert_eq!(handshake(ring(), new()), NamedGroup::X25519);
+        // Two PCs on ring: classical only (rustls 0.23.48 ranks secp384r1 first there).
+        assert_ne!(handshake(ring(), ring()), NamedGroup::X25519MLKEM768);
     }
 }
