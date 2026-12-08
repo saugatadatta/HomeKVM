@@ -1711,7 +1711,7 @@ fn diagnostics(view: &NetView) -> Vec<(Health, &'static str, String)> {
     if let (Some((name, n)), false) = (&view.admin_window, keys_h == Health::Failed) {
         keys_h = Health::Waiting;
         let (count, verb) = if *n == 1 { ("1 key".to_string(), "was") } else { (format!("{n} keys"), "were") };
-        keys = format!("{name}: {count} went to an administrator window and {verb}n't typed");
+        keys = format!("{name}: {count} went to a window HomeKVM can't type in and {verb}n't typed");
     }
     let (sent_h, sent) = activity::copy_sent_row();
     let (got_h, got) = activity::copy_got_row();

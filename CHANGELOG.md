@@ -3,6 +3,14 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [Unreleased]
+
+### Fixed
+- The administrator-window notice didn't show for the On-Screen Keyboard, or for other
+  windows that have more rights than HomeKVM without running as administrator. HomeKVM
+  now compares rights the way Windows does (integrity levels), so it says so for those
+  too: “On-Screen Keyboard” runs with more rights than HomeKVM.
+
 ## [0.12.0]
 
 ### Added

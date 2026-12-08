@@ -45,27 +45,29 @@ pub struct Notice {
 
 impl Notice {
     /// On the PC being controlled: keys or clicks went to `window`, which runs as
-    /// administrator.
-    pub fn typing(window: &str, controller: &str) -> Notice {
+    /// administrator (`admin`) or otherwise has more rights than HomeKVM.
+    pub fn typing(window: &str, admin: bool, controller: &str) -> Notice {
         Notice {
             from: format!("Controlled from {controller}"),
             title: "Can't type into this window".into(),
             text: format!(
-                "\u{201c}{}\u{201d} runs as administrator, and Windows doesn't let HomeKVM type or click in it. Use this PC's own keyboard and mouse for it.",
-                short_title(window)
+                "\u{201c}{}\u{201d} {}, and Windows doesn't let HomeKVM type or click in it. Use this PC's own keyboard and mouse for it.",
+                short_title(window),
+                if admin { "runs as administrator" } else { "runs with more rights than HomeKVM" }
             ),
         }
     }
 
-    /// On the controlling PC: `window`, running as administrator, has the keyboard, so
-    /// control can't move to `target`.
-    pub fn moving(window: &str, target: &str) -> Notice {
+    /// On the controlling PC: `window`, running as administrator (`admin`) or otherwise
+    /// with more rights than HomeKVM, has the keyboard, so control can't move to `target`.
+    pub fn moving(window: &str, admin: bool, target: &str) -> Notice {
         Notice {
             from: String::new(),
             title: format!("Can't move to {target} yet"),
             text: format!(
-                "\u{201c}{}\u{201d} has the keyboard here, and Windows doesn't let HomeKVM take it from an administrator window. Click another window on this PC, then move the mouse over again.",
-                short_title(window)
+                "\u{201c}{}\u{201d} has the keyboard here, and Windows doesn't let HomeKVM take it from {}. Click another window on this PC, then move the mouse over again.",
+                short_title(window),
+                if admin { "an administrator window" } else { "a window with more rights than HomeKVM" }
             ),
         }
     }
@@ -587,10 +589,12 @@ mod tests {
 
     #[test]
     fn notice_text() {
-        let n = Notice::typing("Administrator: Command Prompt", "DESKTOP-HOME");
+        let n = Notice::typing("Administrator: Command Prompt", true, "DESKTOP-HOME");
         assert_eq!(n.from, "Controlled from DESKTOP-HOME");
-        assert!(n.text.starts_with("\u{201c}Administrator: Command Prompt\u{201d} runs as administrator"));
-        let m = Notice::moving("", "Office PC");
+        assert!(n.text.starts_with("\u{201c}Administrator: Command Prompt\u{201d} runs as administrator,"));
+        let k = Notice::typing("On-Screen Keyboard", false, "DESKTOP-HOME");
+        assert!(k.text.starts_with("\u{201c}On-Screen Keyboard\u{201d} runs with more rights than HomeKVM,"));
+        let m = Notice::moving("", true, "Office PC");
         assert_eq!(m.title, "Can't move to Office PC yet");
         assert!(m.text.starts_with("\u{201c}This window\u{201d} has the keyboard here"));
         let long = "x".repeat(200);
@@ -609,8 +613,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dpi = 144;
         let notices = [
-            ("typing", Notice::typing("Administrator: Command Prompt", "DESKTOP-HOME")),
-            ("moving", Notice::moving("Administrator: Windows PowerShell", "Office PC")),
+            ("typing", Notice::typing("Administrator: Command Prompt", true, "DESKTOP-HOME")),
+            ("keyboard", Notice::typing("On-Screen Keyboard", false, "DESKTOP-HOME")),
+            ("moving", Notice::moving("Administrator: Windows PowerShell", true, "Office PC")),
         ];
         for (theme, colors) in [("dark", DARK), ("light", LIGHT)] {
             for (name, notice) in &notices {

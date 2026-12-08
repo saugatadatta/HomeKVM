@@ -37,8 +37,8 @@ pub enum Local {
     Release,
     /// This PC's own keyboard or mouse was used while another PC controlled it.
     Activity,
-    /// Control couldn't move: a window that runs as administrator has the keyboard here
-    /// (its title is in [`blocked_window`]). `edge` is the edge the mouse pushed at, or
+    /// Control couldn't move: a window with more rights than HomeKVM (one that runs as
+    /// administrator, say) has the keyboard here (it's in [`blocked_window`]). `edge` is the edge the mouse pushed at, or
     /// None when control had just been given to the PC there.
     Blocked { edge: Option<crate::proto::Edge> },
 }
@@ -48,21 +48,24 @@ pub enum Local {
 #[cfg_attr(not(feature = "input"), allow(dead_code))]
 pub enum Landed {
     Here,
-    /// Into a window that runs as administrator, so Windows dropped it. `window` is that
-    /// window's title the first time during this visit, for the notice.
-    Admin { window: Option<String> },
+    /// Into a window with more rights than HomeKVM, so Windows dropped it. `window` is
+    /// that window's title the first time during this visit, for the notice; `admin`
+    /// says it runs as administrator (the On-Screen Keyboard, say, doesn't, but still
+    /// has more rights).
+    Higher { window: Option<String>, admin: bool },
 }
 
-static BLOCKED_WINDOW: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static BLOCKED_WINDOW: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
 
-/// The title of the administrator window that last kept control from moving.
-pub fn blocked_window() -> String {
+/// The window with more rights that last kept control from moving: its title, and
+/// whether it runs as administrator.
+pub fn blocked_window() -> (String, bool) {
     BLOCKED_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg_attr(not(feature = "input"), allow(dead_code))]
-fn set_blocked_window(title: String) {
-    *BLOCKED_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = title;
+fn set_blocked_window(title: String, admin: bool) {
+    *BLOCKED_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = (title, admin);
 }
 
 #[cfg(feature = "input")]
@@ -167,12 +170,12 @@ pub mod diag {
         }
         let into_admin = INTO_ADMIN.load(Relaxed);
         if into_admin > 0 {
-            keys.push_str(&format!(" · {into_admin} into administrator windows"));
+            keys.push_str(&format!(" · {into_admin} into windows HomeKVM can't type in"));
         }
         if KEYS_BLOCKED.load(Relaxed) {
             return (
                 Health::Failed,
-                "blocked: the window in front on this PC runs as administrator. Click another window here, then move the mouse over again"
+                "blocked: the window in front on this PC runs with more rights than HomeKVM (as administrator, say). Click another window here, then move the mouse over again"
                     .into(),
             );
         }
@@ -204,7 +207,10 @@ mod real {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc::UnboundedSender;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenElevation, TokenIntegrityLevel,
+        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -459,7 +465,8 @@ mod real {
         let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 2);
         let overlay = HOOKS.with(|h| h.borrow().overlay) as HWND;
         let front = GetForegroundWindow();
-        let blocked = !front.is_null() && front != overlay && runs_higher(front);
+        let higher = if !front.is_null() && front != overlay { higher_rights(front) } else { None };
+        let blocked = higher.is_some();
         super::diag::KEYS_BLOCKED.store(blocked, SeqCst);
         // Keys pressed here that are no longer down lost their release (to the lock
         // screen, say): forget them, or their next release would stay here. The same for
@@ -487,7 +494,7 @@ mod real {
             }
             PREVIOUS_FOREGROUND.store(0, SeqCst);
             CAPTURED.store(false, SeqCst);
-            set_blocked_window(window_title(front));
+            set_blocked_window(window_title(front), higher == Some(true));
             send(Local::Blocked { edge: None });
             send(Local::Release);
             return;
@@ -510,24 +517,61 @@ mod real {
         }
     }
 
-    /// The window's program runs as administrator (or can't even be asked) while
-    /// HomeKVM doesn't: Windows then keeps that window's keys from HomeKVM.
-    unsafe fn runs_higher(hwnd: HWND) -> bool {
-        if elevated(GetCurrentProcess()) == Some(true) {
-            return false;
-        }
+    /// Whether the window's program has more rights than HomeKVM: Windows then keeps
+    /// HomeKVM's keys and clicks from it, and that window's keys from HomeKVM. Windows
+    /// decides by integrity level, so that's what's compared: a program that runs as
+    /// administrator is higher, and so is the On-Screen Keyboard, which isn't elevated
+    /// but has the accessibility right (UIAccess). Some(true) when it runs as
+    /// administrator (or can't be asked), Some(false) for more rights otherwise, and
+    /// None when it has no more rights than HomeKVM.
+    unsafe fn higher_rights(hwnd: HWND) -> Option<bool> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 || pid == std::process::id() {
-            return false;
+            return None;
         }
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
-            return false;
+            return None;
         }
-        let result = elevated(process).unwrap_or(true);
+        let theirs = integrity(process);
+        let admin = elevated(process);
         CloseHandle(process);
-        result
+        let higher = match (integrity(GetCurrentProcess()), theirs) {
+            (Some(mine), Some(theirs)) => theirs > mine,
+            // Integrity levels unreadable: go by elevation, as Windows mostly does.
+            _ => elevated(GetCurrentProcess()) != Some(true) && admin.unwrap_or(true),
+        };
+        higher.then_some(admin.unwrap_or(true))
+    }
+
+    /// A process's integrity level (0x2000 medium, 0x3000 high, and so on); None if its
+    /// token can't be read.
+    unsafe fn integrity(process: HANDLE) -> Option<u32> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        // TOKEN_MANDATORY_LABEL and the SID it points to, which follows it.
+        let mut buf = [0u64; 16];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(sid);
+        (count > 0).then(|| *GetSidSubAuthority(sid, count as u32 - 1))
     }
 
     /// A window's title ("Administrator: Command Prompt", say).
@@ -732,9 +776,10 @@ mod real {
                 // An administrator window has the keyboard: control can't move (the keys
                 // would stay here), so don't start switching at all; try again later.
                 let front = unsafe { GetForegroundWindow() };
-                if !front.is_null() && unsafe { runs_higher(front) } {
+                let higher = if front.is_null() { None } else { unsafe { higher_rights(front) } };
+                if let Some(admin) = higher {
                     super::diag::KEYS_BLOCKED.store(true, SeqCst);
-                    set_blocked_window(unsafe { window_title(front) });
+                    set_blocked_window(unsafe { window_title(front) }, admin);
                     send(Local::Blocked { edge: Some(edge) });
                     self.edge_since = None;
                     self.cooldown = Some(now + BLOCKED_COOLDOWN);
@@ -821,9 +866,10 @@ mod real {
         /// Keys and buttons pressed by us and not yet released.
         keys: HashSet<(u16, u16, bool)>,
         buttons: HashSet<u8>,
-        /// The last window checked for running as administrator, and the answer.
-        checked: (usize, bool),
-        /// Administrator windows already told about during this visit.
+        /// The last window checked for more rights than HomeKVM, and the answer (see
+        /// [`higher_rights`]).
+        checked: (usize, Option<bool>),
+        /// Windows with more rights already told about during this visit.
         noticed: HashSet<usize>,
     }
 
@@ -849,7 +895,7 @@ mod real {
             y,
             keys: HashSet::new(),
             buttons: HashSet::new(),
-            checked: (0, false),
+            checked: (0, None),
             noticed: HashSet::new(),
         });
         move_to(x, y);
@@ -932,8 +978,9 @@ mod real {
         landed
     }
 
-    /// Where replayed input into `hwnd` goes. Windows drops it in a window that runs as
-    /// administrator while HomeKVM doesn't: say so, rather than lose it without a word.
+    /// Where replayed input into `hwnd` goes. Windows drops it in a window with more
+    /// rights than HomeKVM (one that runs as administrator, or the On-Screen Keyboard):
+    /// say so, rather than lose it without a word.
     fn landing(hwnd: HWND) -> Landed {
         if hwnd.is_null() {
             return Landed::Here;
@@ -941,19 +988,17 @@ mod real {
         let key = hwnd as usize;
         let mut guard = target();
         let Some(tg) = guard.as_mut() else { return Landed::Here };
-        let admin = if tg.checked.0 == key {
+        let higher = if tg.checked.0 == key {
             tg.checked.1
         } else {
-            let admin = unsafe { runs_higher(hwnd) };
-            tg.checked = (key, admin);
-            admin
+            let higher = unsafe { higher_rights(hwnd) };
+            tg.checked = (key, higher);
+            higher
         };
-        if !admin {
-            return Landed::Here;
-        }
+        let Some(admin) = higher else { return Landed::Here };
         let first = tg.noticed.insert(key);
         drop(guard);
-        Landed::Admin { window: first.then(|| unsafe { window_title(hwnd) }) }
+        Landed::Higher { window: first.then(|| unsafe { window_title(hwnd) }), admin }
     }
 
     /// Control left: release every key and button we still hold down.
@@ -1012,6 +1057,28 @@ mod real {
         let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         let error = if sent == 1 { 0 } else { unsafe { GetLastError() } };
         super::diag::key_typed(sent == 1, error);
+    }
+
+    #[cfg(test)]
+    mod rights_tests {
+        use super::*;
+
+        #[test]
+        fn own_integrity_is_readable() {
+            let mine = unsafe { integrity(GetCurrentProcess()) }.expect("own integrity level");
+            assert!(mine >= 0x2000, "{mine:#x}");
+        }
+
+        /// With the On-Screen Keyboard open (osk.exe): it's found to have more rights
+        /// than this test, without running as administrator.
+        #[test]
+        #[ignore]
+        fn on_screen_keyboard_has_more_rights() {
+            let class: Vec<u16> = "OSKMainClass ".encode_utf16().collect();
+            let hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), std::ptr::null()) };
+            assert!(!hwnd.is_null(), "open the On-Screen Keyboard first");
+            assert_eq!(unsafe { higher_rights(hwnd) }, Some(false));
+        }
     }
 }
 

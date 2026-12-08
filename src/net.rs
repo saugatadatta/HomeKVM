@@ -489,8 +489,8 @@ impl Inner {
         }
     }
 
-    /// A key or click from `id` was replayed here. Windows drops it in a window that runs
-    /// as administrator: show the notice (once per window each visit) and tell `id`.
+    /// A key or click from `id` was replayed here. Windows drops it in a window with more
+    /// rights than HomeKVM (one that runs as administrator, say): show the notice (once per window each visit) and tell `id`.
     fn landed(&mut self, id: &str, landed: Landed, key_down: bool) {
         match landed {
             Landed::Here => {
@@ -500,9 +500,9 @@ impl Inner {
                     self.send(id, Msg::AdminWindow { keys: 0 });
                 }
             }
-            Landed::Admin { window } => {
+            Landed::Higher { window, admin } => {
                 if let Some(window) = window {
-                    notice::show(Notice::typing(&window, &self.name_of(id)));
+                    notice::show(Notice::typing(&window, admin, &self.name_of(id)));
                 }
                 if key_down {
                     self.admin_keys += 1;
@@ -1627,7 +1627,7 @@ fn on_local(net: &Arc<Net>, event: Local) {
             }
         }
         Local::Blocked { edge } => {
-            // An administrator window here has the keyboard, so control can't move: say
+            // A window with more rights has the keyboard here, so control can't move: say
             // so once (until control has moved), if a PC is there to move to.
             let to = match edge {
                 Some(edge) => peer_at(&net.shared.layout(), edge.dir()).filter(|id| inner.online(id)),
@@ -1635,7 +1635,8 @@ fn on_local(net: &Arc<Net>, event: Local) {
             };
             if let (Some(to), false) = (to, inner.blocked_noticed) {
                 inner.blocked_noticed = true;
-                notice::show(Notice::moving(&input::blocked_window(), &inner.name_of(&to)));
+                let (window, admin) = input::blocked_window();
+                notice::show(Notice::moving(&window, admin, &inner.name_of(&to)));
             }
         }
         Local::Activity => {
