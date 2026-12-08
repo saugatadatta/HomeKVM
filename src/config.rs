@@ -25,31 +25,38 @@ pub struct Config {
     pub layout: Layout,
 }
 
-/// Where paired PCs sit around this one, as paired-PC IDs: a row to the left and
-/// right (each list starts with the PC next to this one and goes outward). Older
-/// settings files may still name a PC above or below; those are read as not placed.
+/// Where paired PCs sit around this one, as paired-PC IDs: a row to the left and right
+/// and a column above and below (each list starts with the PC next to this one and goes
+/// outward). Versions 0.11 and 0.12 read only left and right, and drop above and below
+/// when they save.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
 pub struct Layout {
     pub left: Vec<String>,
     pub right: Vec<String>,
+    pub above: Vec<String>,
+    pub below: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Left,
     Right,
+    Above,
+    Below,
     NotPlaced,
 }
 
 impl Side {
-    pub const ALL: [Side; 3] = [Side::Left, Side::Right, Side::NotPlaced];
+    pub const ALL: [Side; 5] = [Side::Left, Side::Right, Side::Above, Side::Below, Side::NotPlaced];
 
     /// In the dropdown list.
     pub fn label(self) -> &'static str {
         match self {
             Side::Left => "Left side",
             Side::Right => "Right side",
+            Side::Above => "Above",
+            Side::Below => "Below",
             Side::NotPlaced => "Not placed",
         }
     }
@@ -59,17 +66,29 @@ impl Side {
         match self {
             Side::Left => "Left",
             Side::Right => "Right",
+            Side::Above => "Above",
+            Side::Below => "Below",
             Side::NotPlaced => "Not placed",
         }
+    }
+
+    /// Above or below: a place only PCs on 0.13 or later can take.
+    pub fn vertical(self) -> bool {
+        matches!(self, Side::Above | Side::Below)
     }
 }
 
 impl Layout {
     pub fn side_of(&self, id: &str) -> Side {
-        if self.left.iter().any(|x| x == id) {
+        let has = |list: &Vec<String>| list.iter().any(|x| x == id);
+        if has(&self.left) {
             Side::Left
-        } else if self.right.iter().any(|x| x == id) {
+        } else if has(&self.right) {
             Side::Right
+        } else if has(&self.above) {
+            Side::Above
+        } else if has(&self.below) {
+            Side::Below
         } else {
             Side::NotPlaced
         }
@@ -77,11 +96,14 @@ impl Layout {
 
     /// Move a PC to a side's outer end, or take it out.
     pub fn place(&mut self, id: &str, side: Side) {
-        self.left.retain(|x| x != id);
-        self.right.retain(|x| x != id);
+        for list in [&mut self.left, &mut self.right, &mut self.above, &mut self.below] {
+            list.retain(|x| x != id);
+        }
         match side {
             Side::Left => self.left.push(id.to_string()),
             Side::Right => self.right.push(id.to_string()),
+            Side::Above => self.above.push(id.to_string()),
+            Side::Below => self.below.push(id.to_string()),
             Side::NotPlaced => {}
         }
     }
@@ -190,10 +212,23 @@ pub fn turn_off_admin_notice() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Layout};
+    use super::{Config, Layout, Side};
 
-    /// Settings files written by earlier versions (with fields since removed, such as
-    /// Above/Below) still load, and what's saved now reads back the same.
+    /// A PC sits in one place only; moving it takes it out of the old one.
+    #[test]
+    fn a_pc_sits_in_one_place() {
+        let mut layout = Layout::default();
+        layout.place("a", Side::Above);
+        layout.place("b", Side::Above);
+        layout.place("a", Side::Left);
+        assert_eq!((layout.side_of("a"), layout.side_of("b")), (Side::Left, Side::Above));
+        assert_eq!(layout.above, vec!["b".to_string()]);
+        layout.place("b", Side::NotPlaced);
+        assert!(layout.above.is_empty() && layout.side_of("b") == Side::NotPlaced);
+    }
+
+    /// Settings files written by earlier versions still load (0.10's above and below
+    /// come back as placed), and what's saved now reads back the same.
     #[test]
     fn settings_files_keep_working() {
         let old = r#"
@@ -213,7 +248,9 @@ above = ["dd"]
 "#;
         let cfg: Config = toml::from_str(old).expect("old settings");
         assert_eq!(cfg.device_name, "Desk PC");
-        assert_eq!(cfg.layout, Layout { left: vec!["aa".into()], right: vec!["bb".into(), "cc".into()] });
+        let layout = Layout { left: vec!["aa".into()], right: vec!["bb".into(), "cc".into()], above: vec!["dd".into()], below: Vec::new() };
+        assert_eq!(cfg.layout, layout);
+        assert_eq!(cfg.layout.side_of("dd"), Side::Above);
         assert!(!cfg.clipboard_images && cfg.start_at_login && cfg.real_file_limit_mb == 80);
         let saved = toml::to_string_pretty(&cfg).expect("save");
         assert_eq!(toml::from_str::<Config>(&saved).expect("read back"), cfg);

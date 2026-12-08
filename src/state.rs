@@ -67,6 +67,8 @@ pub struct PeerView {
     pub wants_to_pair: bool,
     /// Paired here, but it says it doesn't trust this PC.
     pub untrusted_back: bool,
+    /// Connected, on a version before 0.13: it can't sit above or below.
+    pub old_for_above_below: bool,
 }
 
 /// A pairing waiting for the user to compare codes.

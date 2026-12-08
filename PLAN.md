@@ -35,8 +35,10 @@ controlled by another PC, so you choose the server by choosing where you sit.
   right now is in charge, so two people can't fight over a cursor.
 
 ## UI (references: Mouse Without Borders, Input Leap / Deskflow, lan-mouse)
-- Screen row: this PC in the middle; each paired PC is set to the left or right of it (a
-  menu in its row). The touching edge is where the mouse crosses over.
+- Screen layout: this PC in the middle; each paired PC is set to the left or right of it,
+  or above or below (a menu in its row). The touching edge is where the mouse crosses over.
+  The card always shows the row (the PC next to this one on each side); anything more pops
+  out on hover as a map that glides with the mouse when it doesn't fit.
 - Device list: connected, found nearby (Pair), and paired but offline.
 - Pairing: you click Pair on both PCs, both screens show the same 6-digit code, and you
   confirm it on each (like Bluetooth). The code comes from the encrypted session and a
@@ -126,8 +128,11 @@ Paste, in any app.
 5. Files and folders through the same shared clipboard, with progress.
 6. Releases and code signing (see below).
 
-PCs sit to the left and right only. Above and Below (a cross of screens) was tried during
-0.10 and dropped to keep the layout simple.
+PCs sit in a cross: a row to the left and right and a column above and below, each a line
+going outward (no PCs at the corners). Above and Below was first tried in 0.10 and dropped
+to keep the layout simple; 0.13 brings it back with a card that stays the same size. Top
+and bottom edges switch only when a PC is placed there, and only to PCs on 0.13 or later
+(protocol 3); older PCs can still sit left and right.
 
 ## Code signing (free)
 Unsigned, HomeKVM.exe shows a SmartScreen warning ("Windows protected your PC") and is more

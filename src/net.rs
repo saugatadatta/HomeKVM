@@ -349,14 +349,19 @@ const ADMIN_REPORT_EVERY: Duration = Duration::from_secs(1);
 /// on the right, -1 on the left, and so on outward.
 struct Control {
     target: String,
+    /// In the column above and below, rather than the row to the left and right.
+    vertical: bool,
+    /// The place in that row or column: -1 next to this PC on the left (or above), +1 on
+    /// the right (or below), and so on outward.
     at: i32,
 }
 
-/// The paired PC at a place in the row.
-fn peer_at(layout: &Layout, at: i32) -> Option<String> {
+/// The paired PC at a place in the row (or with `vertical`, the column).
+fn peer_at(layout: &Layout, vertical: bool, at: i32) -> Option<String> {
+    let (before, after) = if vertical { (&layout.above, &layout.below) } else { (&layout.left, &layout.right) };
     match at {
-        p if p > 0 => layout.right.get(p as usize - 1).cloned(),
-        p if p < 0 => layout.left.get(p.unsigned_abs() as usize - 1).cloned(),
+        p if p > 0 => after.get(p as usize - 1).cloned(),
+        p if p < 0 => before.get(p.unsigned_abs() as usize - 1).cloned(),
         _ => None,
     }
 }
@@ -453,9 +458,14 @@ impl Inner {
         self.peers.get(id).is_some_and(|p| p.trusted() && p.link.is_some())
     }
 
+    /// Online, and for a place above or below, on a version that knows those edges.
+    fn can_enter(&self, id: &str, vertical: bool) -> bool {
+        self.online(id) && (!vertical || self.peers.get(id).is_some_and(|p| p.version >= proto::ABOVE_BELOW))
+    }
+
     /// Turn down a pairing step from `id`. Versions before 0.11 only know a plain reject.
     fn reject(&self, id: &str, reason: u8) {
-        let reason = if self.peers.get(id).is_some_and(|p| p.version >= proto::VERSION) { reason } else { reject::CANCELLED };
+        let reason = if self.peers.get(id).is_some_and(|p| p.version >= proto::PAIRING) { reason } else { reject::CANCELLED };
         self.send(id, Msg::PairReject { reason });
     }
 
@@ -671,6 +681,8 @@ impl Net {
                             .or_else(|| p.addrs.first().map(|a| a.ip().to_string())),
                         wants_to_pair: inner.invites.contains_key(id),
                         untrusted_back: p.untrusted_back,
+                        // Unknown (0) while not connected: don't warn about it then.
+                        old_for_above_below: (1..proto::ABOVE_BELOW).contains(&p.version),
                     })
                     .collect(),
                 pairing: inner.pairing.as_ref().map(|p| PairingView {
@@ -990,7 +1002,7 @@ fn begin_pairing(inner: &mut Inner, id: &str) {
         return;
     }
     let Some(link) = inner.peers.get(id).and_then(|p| p.link.as_ref()).map(|l| l.conn.stable_id()) else { return };
-    if inner.peers.get(id).is_some_and(|p| (1..proto::VERSION).contains(&p.version)) {
+    if inner.peers.get(id).is_some_and(|p| (1..proto::PAIRING).contains(&p.version)) {
         inner.notice = Some(old_version_notice(&inner.name_of(id)));
         return;
     }
@@ -1387,7 +1399,7 @@ fn on_message(net: &Net, id: &str, conn: &quinn::Connection, msg: Msg) {
                     begin_pairing(&mut inner, id);
                     changed = true;
                 }
-                if pairing_with_it && v < proto::VERSION {
+                if pairing_with_it && v < proto::PAIRING {
                     let notice = old_version_notice(&inner.name_of(id));
                     inner.cancel_pairing(id, Some(notice));
                     changed = true;
@@ -1463,8 +1475,8 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
     match msg {
         Msg::Move { dx, dy } if from_controller => {
             if let Some((edge, y)) = input::inject_move(dx, dy) {
-                // Pushed past this screen's left or right edge: tell the controller.
-                inner.send(id, Msg::Overflow { dir: edge.dir() as i8, y, vertical: false });
+                // Pushed past an edge of this screen: tell the controller.
+                inner.send(id, Msg::Overflow { dir: edge.dir() as i8, y, vertical: edge.vertical() });
             }
         }
         Msg::Button { b, down } if from_controller => {
@@ -1505,22 +1517,23 @@ fn on_input_message(net: &Net, id: &str, msg: Msg) -> Option<Msg> {
                 changed = true;
             }
         }
-        // Only one step left or right; top and bottom edges (older versions) lead nowhere.
-        Msg::Overflow { dir, y, vertical } if to_target && !vertical && (dir == -1 || dir == 1) => {
+        // One step along the row (or column) the controlled PC sits in. A push the other
+        // way leads nowhere: there are no PCs at the corners.
+        Msg::Overflow { dir, y, vertical }
+            if to_target && (dir == -1 || dir == 1) && inner.control.as_ref().is_some_and(|c| c.vertical == vertical) =>
+        {
             let p = inner.control.as_ref().map_or(0, |c| c.at);
             let pos = p + dir as i32;
             if pos == 0 {
                 // Back home: the cursor appears at the edge facing that PC.
-                let edge = if p > 0 { Edge::Right } else { Edge::Left };
-                inner.stop_control(Some((edge, y)));
+                inner.stop_control(Some((Edge::toward(vertical, p), y)));
                 changed = true;
-            } else if let Some(next) = peer_at(&net.shared.layout(), pos).filter(|n| inner.online(n)) {
-                // On along the row to the next PC.
+            } else if let Some(next) = peer_at(&net.shared.layout(), vertical, pos).filter(|n| inner.can_enter(n, vertical)) {
+                // On along the row (or column) to the next PC, through the edge facing back.
                 inner.send(id, Msg::Leave);
-                let edge = if dir > 0 { Edge::Left } else { Edge::Right };
-                inner.send(&next, Msg::Enter { edge, y });
+                inner.send(&next, Msg::Enter { edge: Edge::toward(vertical, -(dir as i32)), y });
                 inner.new_visit(&next);
-                inner.control = Some(Control { target: next, at: pos });
+                inner.control = Some(Control { target: next, vertical, at: pos });
                 changed = true;
             }
         }
@@ -1602,11 +1615,11 @@ fn on_local(net: &Arc<Net>, event: Local) {
         }
         Local::EdgePush { edge, y } => {
             let busy = target.is_some() || inner.controlled_by.is_some() || net.shared.paused();
-            let at = edge.dir();
-            let next = peer_at(&net.shared.layout(), at).filter(|id| inner.online(id));
+            let (vertical, at) = (edge.vertical(), edge.dir());
+            let next = peer_at(&net.shared.layout(), vertical, at).filter(|id| inner.can_enter(id, vertical));
             if let (false, Some(id)) = (busy, next) {
                 inner.new_visit(&id);
-                inner.control = Some(Control { target: id.clone(), at });
+                inner.control = Some(Control { target: id.clone(), vertical, at });
                 input::capture();
                 // Leaving through this screen's right edge arrives through the other's left.
                 inner.send(&id, Msg::Enter { edge: edge.opposite(), y });
@@ -1630,7 +1643,7 @@ fn on_local(net: &Arc<Net>, event: Local) {
             // A window with more rights has the keyboard here, so control can't move: say
             // so once (until control has moved), if a PC is there to move to.
             let to = match edge {
-                Some(edge) => peer_at(&net.shared.layout(), edge.dir()).filter(|id| inner.online(id)),
+                Some(edge) => peer_at(&net.shared.layout(), edge.vertical(), edge.dir()).filter(|id| inner.can_enter(id, edge.vertical())),
                 None => target.clone(),
             };
             if let (Some(to), false) = (to, inner.blocked_noticed) {

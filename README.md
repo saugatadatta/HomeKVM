@@ -32,7 +32,8 @@ idea with less to set up and less to go wrong:
 - **One small app.** It runs in the tray, can start with Windows, and needs no admin rights.
 - **Simple pairing.** PCs on your network show up on their own. Click Pair on both, and check
   that they show the same 6-digit code.
-- **A clear screen layout.** Each paired PC goes to the left or right of this one.
+- **A clear screen layout.** Each paired PC goes to the left or right of this one, or above
+  or below it.
 - **One shared clipboard.** Text, screenshots and files, last copy wins. Files only move when
   you paste.
 
@@ -58,8 +59,10 @@ These are the Microsoft Store screenshots, made from a dev build with sample PCs
 - **Pairing:** PCs on your network show up on their own. Click **Pair** on both, check that
   they show the same 6-digit code, and confirm on each. Only paired PCs can connect, over an
   encrypted link (QUIC with TLS 1.3).
-- **Screen layout:** each paired PC goes to the left or right of this one. A **Server** badge
-  shows the PC whose keyboard and mouse are in control.
+- **Screen layout:** each paired PC goes to the left or right of this one, or above or below
+  it, and a side can hold several PCs in a line. The card shows the PC next to this one on
+  the left and right; when more is placed, hovering it shows the whole layout. A **Server**
+  badge shows the PC whose keyboard and mouse are in control.
 - **Shared clipboard:** text and images (screenshots too), last copy wins, both ways. Copies
   that password managers mark as private are never sent.
 - **Files and folders,** through the same clipboard. Copying sends only the list; the data

@@ -192,10 +192,25 @@ pub struct App {
     right_natural: f32,
     /// First row shown in the Other PCs list.
     first_peer: usize,
-    /// Which PC each side of the row shows when it holds more than one.
-    left_page: usize,
-    right_page: usize,
+    /// The full screen layout, popped out over its card while the mouse is on it.
+    map: MapState,
 }
+
+/// The screen layout's pop-out: open, since when the mouse is on the card (it opens after
+/// [`MAP_HOVER`]), where it was drawn last frame, and where its view has glided to.
+#[derive(Default)]
+struct MapState {
+    open: bool,
+    /// In egui's time (seconds), so the picture test can step through it.
+    hover_since: Option<f64>,
+    rect: Option<Rect>,
+    pan: Option<Vec2>,
+}
+
+/// How long the mouse rests on the Screen layout card before the full layout pops out.
+const MAP_HOVER: Duration = Duration::from_millis(250);
+/// Room around the tiles inside the pop-out's view.
+const MAP_PAD: f32 = 12.0;
 
 /// The "server" badge on a screen card: the PC whose keyboard and mouse drive.
 #[derive(Clone, Copy, PartialEq)]
@@ -207,6 +222,7 @@ enum Badge {
 }
 
 /// What a screen card shows.
+#[derive(Clone)]
 struct Card {
     /// None: an empty spot.
     name: Option<String>,
@@ -261,8 +277,7 @@ impl App {
             left_natural: 0.0,
             right_natural: 0.0,
             first_peer: 0,
-            left_page: 0,
-            right_page: 0,
+            map: MapState::default(),
         }
     }
 
@@ -339,85 +354,285 @@ impl App {
         Card { name: Some(p.name.clone()), sub, me: false, online: p.connected, badge, laptop: false }
     }
 
-    fn layout_card(&mut self, ui: &mut Ui) {
-        // The PCs on each side (paired only; the layout stores their IDs).
-        let paired = |id: &String| self.view.peer(id).filter(|p| p.paired).cloned();
-        let demo = store_demo();
-        let (lefts, rights): (Vec<PeerView>, Vec<PeerView>) = if demo {
-            // Dev-only preview for Store screenshots, never saved.
-            demo::layout()
-        } else {
-            let l = &self.cfg.layout;
-            (l.left.iter().filter_map(paired).collect(), l.right.iter().filter_map(paired).collect())
-        };
-        self.left_page = self.left_page.min(lefts.len().saturating_sub(1));
-        self.right_page = self.right_page.min(rights.len().saturating_sub(1));
-
+    /// This PC's own screen card.
+    fn me_card(&self, demo: bool) -> Card {
         let controlling = self.view.controlling_id.is_some();
         let controlled = self.view.controlled_by_id.is_some();
-        let my_badge = if controlling {
+        let badge = if controlling {
             Some(Badge::InUse)
         } else if !controlled && (shares_input(&self.cfg, &self.attached) || demo) {
             Some(Badge::Server)
         } else {
             None
         };
-        let me = Card {
+        Card {
             name: Some(self.cfg.device_name.clone()),
             sub: if controlled { "in use".into() } else { "this PC".into() },
             me: true,
             online: true,
-            badge: my_badge,
+            badge,
             laptop: self.attached.builtin_keyboard && self.attached.builtin_pointer,
+        }
+    }
+
+    /// A placed PC's card; `sub` says where it sits. One on a version before 0.13
+    /// placed above or below says it needs updating (control never goes there).
+    fn placed_card(&self, p: &PeerView, sub: String, vertical: bool) -> Card {
+        if vertical && p.old_for_above_below {
+            let mut card = self.peer_card(p, String::new());
+            card.sub = "needs 0.13 there".into();
+            return card;
+        }
+        self.peer_card(p, sub)
+    }
+
+    /// The Screen layout card: this PC with the PC next to it on the left and right, as
+    /// always. Whatever doesn't fit that row (PCs above or below, more than one on a side)
+    /// is named in a small hint, and the full layout pops out while the mouse is on the
+    /// card ([`Self::layout_map`]). The card itself never changes size.
+    fn layout_card(&mut self, ui: &mut Ui) {
+        // The PCs on each side (paired only; the layout stores their IDs).
+        let paired = |id: &String| self.view.peer(id).filter(|p| p.paired).cloned();
+        let demo = store_demo();
+        let sides: [Vec<PeerView>; 4] = if demo {
+            // Dev-only preview for Store screenshots, never saved.
+            demo::layout()
+        } else {
+            let l = &self.cfg.layout;
+            [&l.left, &l.right, &l.above, &l.below].map(|list| list.iter().filter_map(paired).collect())
         };
-        let side_card = |list: &[PeerView], page: usize, side: &str| -> Card {
-            match list.get(page) {
+        let [lefts, rights, aboves, belows] = &sides;
+        let fits = aboves.is_empty() && belows.is_empty() && lefts.len() <= 1 && rights.len() <= 1;
+        let hidden = hidden_text(&sides);
+
+        let me = self.me_card(demo);
+        let side_card = |list: &[PeerView], side: &str| -> Card {
+            match list.first() {
                 Some(p) => {
-                    let sub = if list.len() > 1 { format!("{side} · {} of {}", page + 1, list.len()) } else { side.to_string() };
+                    let sub = if list.len() > 1 { format!("{side} · +{} more", list.len() - 1) } else { side.to_string() };
                     self.peer_card(p, sub)
                 }
                 None => Card { name: None, sub: format!("{side} side empty"), me: false, online: false, badge: None, laptop: false },
             }
         };
-        let left = side_card(&lefts, self.left_page, "left");
-        let right = side_card(&rights, self.right_page, "right");
-        let (more_left, more_right) = (lefts.len() > 1, rights.len() > 1);
+        let left = side_card(lefts, "left");
+        let right = side_card(rights, "right");
 
-        card(ui, I_LAYOUT, "Screen layout", |_| {}, |ui| {
-            let p = pal(ui);
-            ui.label(
-                RichText::new("Place paired PCs left or right. The mouse crosses where they touch.").size(12.0).color(p.tx2),
-            );
-            ui.add_space(6.0);
-            let full_w = ui.available_width();
-            let w = ((full_w - 2.0 * LINK_GAP) / 3.0).min(SCREEN_W);
-            let row_w = 3.0 * w + 2.0 * LINK_GAP;
-            let (area, _) = ui.allocate_exact_size(Vec2::new(full_w, BADGE_ROOM + SCREEN_H + 2.0), Sense::hover());
-            let x0 = area.center().x - row_w / 2.0;
-            let y = area.top() + BADGE_ROOM;
-            let at = |x: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, SCREEN_H));
-            let (left_r, me_r, right_r) = (at(x0), at(x0 + w + LINK_GAP), at(x0 + 2.0 * (w + LINK_GAP)));
+        let card_rect = ui
+            .scope(|ui| {
+                let hint = |ui: &mut Ui| {
+                    if !fits {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| hint_pill(ui, &hidden));
+                    }
+                };
+                card(ui, I_LAYOUT, "Screen layout", hint, |ui| {
+                    let p = pal(ui);
+                    let help = if fits {
+                        "Place paired PCs on any side. The mouse crosses where they touch."
+                    } else {
+                        "Place paired PCs on any side. Hover here to see them all."
+                    };
+                    ui.label(RichText::new(help).size(12.0).color(p.tx2));
+                    ui.add_space(6.0);
+                    let full_w = ui.available_width();
+                    let w = ((full_w - 2.0 * LINK_GAP) / 3.0).min(SCREEN_W);
+                    let row_w = 3.0 * w + 2.0 * LINK_GAP;
+                    let (area, _) = ui.allocate_exact_size(Vec2::new(full_w, BADGE_ROOM + SCREEN_H + 2.0), Sense::hover());
+                    let x0 = area.center().x - row_w / 2.0;
+                    let y = area.top() + BADGE_ROOM;
+                    let at = |x: f32| Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, SCREEN_H));
+                    let (left_r, me_r, right_r) = (at(x0), at(x0 + w + LINK_GAP), at(x0 + 2.0 * (w + LINK_GAP)));
 
-            // Short blue lines where the mouse crosses between screens.
-            let cy = me_r.center().y;
-            let link = Stroke::new(2.0_f32, p.ac);
-            if left.name.is_some() {
-                ui.painter().line_segment([Pos2::new(left_r.right() + 1.0, cy), Pos2::new(me_r.left() - 1.0, cy)], link);
+                    // Short blue lines where the mouse crosses between screens.
+                    let cy = me_r.center().y;
+                    let link = Stroke::new(2.0_f32, p.ac);
+                    if left.name.is_some() {
+                        ui.painter().line_segment([Pos2::new(left_r.right() + 1.0, cy), Pos2::new(me_r.left() - 1.0, cy)], link);
+                    }
+                    if right.name.is_some() {
+                        ui.painter().line_segment([Pos2::new(me_r.right() + 1.0, cy), Pos2::new(right_r.left() - 1.0, cy)], link);
+                    }
+                    screen_card(ui, left_r, &left, "left");
+                    screen_card(ui, right_r, &right, "right");
+                    screen_card(ui, me_r, &me, "me");
+                });
+            })
+            .response
+            .rect;
+        self.layout_map(ui.ctx(), card_rect, &sides, fits, &me, &hidden);
+    }
+
+    /// The full screen layout over the card: every placed PC, each side a line going
+    /// outward from this PC. It opens after the mouse rests on the card for
+    /// [`MAP_HOVER`] and closes once the mouse is off both. Floating above the window's
+    /// content, it never changes the window's size. When the layout is bigger than the
+    /// pop-out, the view glides with the mouse (toward an edge to look that way, back to
+    /// this PC when the mouse leaves it); otherwise it stands still.
+    fn layout_map(&mut self, ctx: &Context, card_rect: Rect, sides: &[Vec<PeerView>; 4], fits: bool, me: &Card, hidden: &str) {
+        let now = ctx.input(|i| i.time);
+        let pointer = ctx.pointer_hover_pos();
+        let over = |r: Option<Rect>| r.zip(pointer).is_some_and(|(r, p)| r.contains(p));
+        if fits {
+            self.map = MapState::default();
+            return;
+        }
+        if self.map.open {
+            if !over(Some(card_rect)) && !over(self.map.rect) {
+                self.map = MapState::default();
             }
-            if right.name.is_some() {
-                ui.painter().line_segment([Pos2::new(me_r.right() + 1.0, cy), Pos2::new(right_r.left() - 1.0, cy)], link);
+        } else if over(Some(card_rect)) {
+            let since = *self.map.hover_since.get_or_insert(now);
+            let waited = now - since;
+            if waited >= MAP_HOVER.as_secs_f64() {
+                self.map = MapState { open: true, ..Default::default() };
+            } else {
+                ctx.request_repaint_after(MAP_HOVER.saturating_sub(Duration::from_secs_f64(waited)));
             }
-            screen_card(ui, left_r, &left, "left");
-            screen_card(ui, right_r, &right, "right");
-            screen_card(ui, me_r, &me, "me");
-            // A side with more than one PC: a round button on its outer edge steps through them.
-            if more_left && round_button(ui, Pos2::new(left_r.left(), cy), I_LEFT, "page-left") {
-                self.left_page = (self.left_page + 1) % lefts.len().max(1);
+        } else {
+            self.map.hover_since = None;
+        }
+        if !self.map.open {
+            return;
+        }
+
+        // Every spot: (column, row) from this PC, and its card. An empty side shows its
+        // empty spot next to this PC.
+        let mut cells: Vec<(i32, i32, Card)> = vec![(0, 0, me.clone())];
+        let places = [("left", -1, 0), ("right", 1, 0), ("above", 0, -1), ("below", 0, 1)];
+        for (list, (side, dx, dy)) in sides.iter().zip(places) {
+            if list.is_empty() {
+                let empty = Card { name: None, sub: format!("{side} side empty"), me: false, online: false, badge: None, laptop: false };
+                cells.push((dx, dy, empty));
             }
-            if more_right && round_button(ui, Pos2::new(right_r.right(), cy), I_RIGHT, "page-right") {
-                self.right_page = (self.right_page + 1) % rights.len().max(1);
+            for (i, pc) in list.iter().enumerate() {
+                let sub = if list.len() > 1 { format!("{side} · {}", ordinal(i + 1)) } else { side.to_string() };
+                let n = i as i32 + 1;
+                cells.push((dx * n, dy * n, self.placed_card(pc, sub, dy != 0)));
             }
-        });
+        }
+
+        let shown = egui::Area::new(egui::Id::unique("layout-map"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(card_rect.min)
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                Frame::NONE
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.ac))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(CARD_PADDING as i8 - BORDER))
+                    .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(90) })
+                    .show(ui, |ui| {
+                        let w = card_rect.width() - 2.0 * CARD_PADDING;
+                        ui.set_width(w);
+                        ui.allocate_ui_with_layout(Vec2::new(w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new(I_LAYOUT).font(icon_font(16.0)).color(p.ac));
+                            ui.label(RichText::new("Screen layout").font(semibold(13.0)).color(p.tx));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(hidden).size(11.5).color(p.tx3));
+                            });
+                        });
+                        ui.add_space(8.0);
+                        self.map_view(ui, &cells);
+                    });
+            });
+        self.map.rect = Some(shown.response.rect);
+    }
+
+    /// The pop-out's view onto the layout (see [`Self::layout_map`]).
+    fn map_view(&mut self, ui: &mut Ui, cells: &[(i32, i32, Card)]) {
+        let p = pal(ui);
+        let (w, h, gap) = (SCREEN_W, SCREEN_H, LINK_GAP);
+        let (min_x, max_x) = cells.iter().fold((0, 0), |(a, b), c| (a.min(c.0), b.max(c.0)));
+        let (min_y, max_y) = cells.iter().fold((0, 0), |(a, b), c| (a.min(c.1), b.max(c.1)));
+        let span = |n: i32, size: f32| n as f32 * size + (n - 1) as f32 * gap + 2.0 * MAP_PAD;
+        let content = Vec2::new(span(max_x - min_x + 1, w), span(max_y - min_y + 1, h));
+        let view_size = Vec2::new(ui.available_width(), content.y.min(span(3, h)));
+        let (view, _) = ui.allocate_exact_size(view_size, Sense::hover());
+        let reach = (content - view_size).max(Vec2::ZERO);
+        // Content at no glide: centered where it fits, from the left or top where it doesn't.
+        let rest = Vec2::new(if reach.x > 0.0 { 0.0 } else { (view_size.x - content.x) / 2.0 }, 0.0);
+        let spot = |gx: i32, gy: i32| {
+            Vec2::new(MAP_PAD + (gx - min_x) as f32 * (w + gap), MAP_PAD + (gy - min_y) as f32 * (h + gap) + BADGE_ROOM / 2.0)
+        };
+        // Glide: home has this PC in the middle; the mouse in the view looks around.
+        let me_center = spot(0, 0) + Vec2::new(w, h) / 2.0;
+        let home = (me_center - view_size / 2.0).clamp(Vec2::ZERO, reach);
+        let target = match ui.ctx().pointer_hover_pos().filter(|pos| view.contains(*pos)) {
+            Some(pos) => {
+                // The outer fifth of each side reaches the far end.
+                const EDGE: f32 = 0.18;
+                let f = |v: f32, n: f32| ((v / n - EDGE) / (1.0 - 2.0 * EDGE)).clamp(0.0, 1.0);
+                let at = pos - view.min;
+                Vec2::new(reach.x * f(at.x, view_size.x), reach.y * f(at.y, view_size.y))
+            }
+            None => home,
+        };
+        let mut pan = self.map.pan.unwrap_or(home);
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let k = 1.0 - 0.88_f32.powf(dt * 60.0);
+        pan += (target - pan) * k;
+        if (target - pan).length() < 0.3 {
+            pan = target;
+        } else {
+            ui.ctx().request_repaint();
+        }
+        self.map.pan = Some(pan);
+        let origin = view.min + rest - pan;
+
+        let mut inner = ui.new_child(UiBuilder::new().max_rect(view));
+        inner.set_clip_rect(view.intersect(ui.clip_rect()));
+        let rect_of = |gx: i32, gy: i32| Rect::from_min_size(origin + spot(gx, gy), Vec2::new(w, h));
+        // Short blue lines where the mouse crosses, between neighbors in each line.
+        let link = Stroke::new(2.0_f32, p.ac);
+        let named = |gx: i32, gy: i32| cells.iter().any(|c| c.0 == gx && c.1 == gy && c.2.name.is_some());
+        for (gx, gy, card) in cells {
+            let (nx, ny) = (gx - gx.signum(), gy - gy.signum());
+            if (*gx, *gy) == (0, 0) || card.name.is_none() || !named(nx, ny) {
+                continue;
+            }
+            let (a, b) = (rect_of(*gx, *gy), rect_of(nx, ny));
+            let seg = if *gy == 0 {
+                let y = a.center().y;
+                if *gx < 0 { [Pos2::new(a.right() + 1.0, y), Pos2::new(b.left() - 1.0, y)] } else { [Pos2::new(b.right() + 1.0, y), Pos2::new(a.left() - 1.0, y)] }
+            } else {
+                let x = a.center().x;
+                if *gy < 0 { [Pos2::new(x, a.bottom() + 1.0), Pos2::new(x, b.top() - 1.0)] } else { [Pos2::new(x, b.bottom() + 1.0), Pos2::new(x, a.top() - 1.0)] }
+            };
+            inner.painter().line_segment(seg, link);
+        }
+        for (gx, gy, card) in cells {
+            screen_card(&mut inner, rect_of(*gx, *gy), card, &format!("map {gx} {gy}"));
+        }
+
+        // Soft edges with an arrow where the layout goes on past the view.
+        let more = [
+            (pan.x > 1.0, Rect::from_min_size(view.min, Vec2::new(34.0, view.height())), I_LEFT),
+            (pan.x < reach.x - 1.0, Rect::from_min_max(Pos2::new(view.right() - 34.0, view.top()), view.max), I_RIGHT),
+            (pan.y > 1.0, Rect::from_min_size(view.min, Vec2::new(view.width(), 30.0)), I_UP),
+            (pan.y < reach.y - 1.0, Rect::from_min_max(Pos2::new(view.left(), view.bottom() - 30.0), view.max), I_DOWN),
+        ];
+        for (i, (on, rect, icon)) in more.into_iter().enumerate() {
+            if !on {
+                continue;
+            }
+            fade_towards(ui, rect, p.card, i);
+            let c = match i {
+                0 => Pos2::new(rect.left() + 11.0, rect.center().y),
+                1 => Pos2::new(rect.right() - 11.0, rect.center().y),
+                2 => Pos2::new(rect.center().x, rect.top() + 11.0),
+                _ => Pos2::new(rect.center().x, rect.bottom() - 11.0),
+            };
+            ui.painter().circle(c, 9.0, p.raise, Stroke::new(1.0_f32, p.line2));
+            ui.painter().text(c, Align2::CENTER_CENTER, icon, icon_font(12.0), p.tx);
+        }
+        if reach != Vec2::ZERO {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Move the mouse toward an edge to look that way").size(11.0).color(p.tx3));
+            });
+        }
     }
 
     fn this_pc_card(&mut self, ui: &mut Ui) {
@@ -727,7 +942,10 @@ impl App {
                 .selected_text(side.short())
                 .show_ui(ui, |ui| {
                     for s in Side::ALL {
-                        ui.selectable_value(&mut side, s, s.label());
+                        let usable = !(s.vertical() && peer.old_for_above_below);
+                        ui.add_enabled_ui(usable, |ui| ui.selectable_value(&mut side, s, s.label()))
+                            .response
+                            .on_disabled_hover_text(format!("Update HomeKVM on {} to 0.13 or later to place it above or below.", peer.name));
                     }
                 });
             if side != before {
@@ -974,6 +1192,7 @@ pub fn shares_input(cfg: &Config, attached: &Attached) -> bool {
 pub fn apply_settings(cfg: &Config, attached: &Attached) {
     crate::input::set_enabled(cfg.share_input.unwrap_or(attached.suggests_sharing()));
     crate::input::set_edge_delay(cfg.edge_delay);
+    crate::input::set_vertical_edges(!cfg.layout.above.is_empty(), !cfg.layout.below.is_empty());
     crate::notice::set_enabled(cfg.admin_notice);
     crate::clipboard::set_options(cfg.clipboard_text, cfg.clipboard_images, cfg.send_files, cfg.real_file_limit_mb);
 }
@@ -1000,10 +1219,15 @@ mod demo {
         mode().starts_with("store")
     }
 
-    /// The sample screen layout.
-    pub fn layout() -> (Vec<PeerView>, Vec<PeerView>) {
+    /// The sample screen layout: left, right, above, below. HOMEKVM_DEMO=store-layout
+    /// adds a PC above and a second one on each side, for the pop-out.
+    pub fn layout() -> [Vec<PeerView>; 4] {
         let sample = |name: &str| PeerView { id: name.into(), name: name.into(), paired: true, connected: true, ..Default::default() };
-        (vec![sample("CREATORX")], vec![sample("Office PC")])
+        if mode() == "store-layout" {
+            let offline = |name: &str| PeerView { connected: false, ..sample(name) };
+            return [vec![sample("CREATORX"), offline("Lab PC")], vec![sample("Office PC"), offline("Studio PC")], vec![sample("Media PC")], Vec::new()];
+        }
+        [vec![sample("CREATORX")], vec![sample("Office PC")], Vec::new(), Vec::new()]
     }
 
     /// The sample network.
@@ -1018,6 +1242,7 @@ mod demo {
             addr: Some(addr.into()),
             wants_to_pair: false,
             untrusted_back: false,
+            old_for_above_below: false,
         };
         let mut peers = vec![pc("CREATORX", true, "192.168.1.24"), pc("Office PC", true, "192.168.1.31"), pc("Media PC", false, "192.168.1.40")];
         // store-many: 8 PCs; store-many-N: N PCs.
@@ -1064,8 +1289,8 @@ mod demo {
     pub fn on() -> bool {
         false
     }
-    pub fn layout() -> (Vec<PeerView>, Vec<PeerView>) {
-        (Vec::new(), Vec::new())
+    pub fn layout() -> [Vec<PeerView>; 4] {
+        Default::default()
     }
     pub fn view() -> NetView {
         NetView::default()
@@ -1503,15 +1728,78 @@ fn fade(ui: &Ui, rect: Rect, color: Color32, towards_top: bool) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
-/// A round button with an icon (paging the screens).
-fn round_button(ui: &mut Ui, center: Pos2, icon: &str, id: &str) -> bool {
+/// What the Screen layout card's row doesn't show: "1 above · +1 left", or empty.
+fn hidden_text(sides: &[Vec<PeerView>; 4]) -> String {
+    let [lefts, rights, aboves, belows] = sides;
+    let mut parts = Vec::new();
+    for (list, side) in [(aboves, "above"), (belows, "below")] {
+        if !list.is_empty() {
+            parts.push(format!("{} {side}", list.len()));
+        }
+    }
+    for (list, side) in [(lefts, "left"), (rights, "right")] {
+        if list.len() > 1 {
+            parts.push(format!("+{} {side}", list.len() - 1));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// "1st", "2nd", "3rd", "4th"...
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// A small outlined pill with quiet text, on the right of a card's title row.
+fn hint_pill(ui: &mut Ui, text: &str) {
     let p = pal(ui);
-    let rect = Rect::from_center_size(center, Vec2::splat(22.0));
-    let response = ui.interact(rect, ui.scope_id().with(("round", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hovered = response.hovered();
-    ui.painter().circle(center, 11.0, if hovered { p.hov } else { p.card }, Stroke::new(1.0_f32, if hovered { p.tx3 } else { p.line2 }));
-    ui.painter().text(center, Align2::CENTER_CENTER, icon, icon_font(13.0), if hovered { p.tx } else { p.tx2 });
-    response.clicked()
+    Frame::NONE
+        .stroke(Stroke::new(1.0_f32, p.line2))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 1))
+        .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(p.tx2)));
+}
+
+/// An edge fading into the card, from clear to `color`, towards the left (0), right (1),
+/// top (2) or bottom (3) of `rect`.
+fn fade_towards(ui: &Ui, rect: Rect, color: Color32, towards: usize) {
+    let mut mesh = egui::Mesh::default();
+    let stops = [(0.0, Color32::TRANSPARENT), (0.45, color.gamma_multiply(0.85)), (0.7, color), (1.0, color)];
+    for (t, c) in stops {
+        let (a, b) = match towards {
+            0 => {
+                let x = rect.right() - t * rect.width();
+                (Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()))
+            }
+            1 => {
+                let x = rect.left() + t * rect.width();
+                (Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()))
+            }
+            2 => {
+                let y = rect.bottom() - t * rect.height();
+                (Pos2::new(rect.left(), y), Pos2::new(rect.right(), y))
+            }
+            _ => {
+                let y = rect.top() + t * rect.height();
+                (Pos2::new(rect.left(), y), Pos2::new(rect.right(), y))
+            }
+        };
+        mesh.colored_vertex(a, c);
+        mesh.colored_vertex(b, c);
+    }
+    for i in 0..(stops.len() as u32 - 1) {
+        let k = i * 2;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 3, k + 2);
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 /// One screen in the layout: this PC, a placed PC, or an empty spot. Brighter under the

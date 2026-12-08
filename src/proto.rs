@@ -47,7 +47,8 @@ pub enum Msg {
 
     // ---- Keyboard and mouse sharing (only between paired PCs) ----
     /// Controller -> target: input now goes to you; show the cursor at `edge`, `y` (0..1)
-    /// down it.
+    /// along it (down a left or right edge, across a top or bottom one). Top and bottom
+    /// go only to PCs on protocol [`ABOVE_BELOW`] or later.
     Enter { edge: Edge, y: f32 },
     /// Controller -> target: input goes elsewhere now; release any held keys and buttons.
     Leave,
@@ -59,13 +60,14 @@ pub enum Msg {
     Wheel { d: i32, h: bool },
     /// A key by scan code (layout-independent), with the virtual key as a fallback.
     Key { vk: u16, sc: u16, ext: bool, down: bool },
-    /// Target -> controller: the cursor was pushed past my left (-1) or right (+1) edge.
-    /// `y` is the position down that edge (0..1). Versions 0.10.0 to 0.10.5 also reported
-    /// the top and bottom edges with `vertical`; those lead nowhere and are ignored.
+    /// Target -> controller: the cursor was pushed past my left (-1) or right (+1) edge,
+    /// or with `vertical` my top (-1) or bottom (+1) edge. `y` is the position along that
+    /// edge (0..1). Versions 0.11 and 0.12 ignore `vertical` ones; 0.10.0 to 0.10.5 sent
+    /// them too, and they only lead somewhere for a PC placed above or below.
     Overflow {
         dir: i8,
         y: f32,
-        #[serde(default, skip_serializing)]
+        #[serde(default, skip_serializing_if = "is_false")]
         vertical: bool,
     },
     /// Target -> controller: someone is using my own keyboard or mouse; stop sending.
@@ -77,7 +79,13 @@ pub enum Msg {
 }
 
 /// This version's protocol (see `Msg::Hello`).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+
+/// Pairing with commit-then-reveal steps (0.11 on): PCs before it can't pair.
+pub const PAIRING: u32 = 2;
+
+/// PCs above and below (0.13 on): `Enter` at a top or bottom edge, vertical `Overflow`.
+pub const ABOVE_BELOW: u32 = 3;
 
 fn version_one() -> u32 {
     1
@@ -87,30 +95,53 @@ fn is_zero(n: &u8) -> bool {
     *n == 0
 }
 
-/// A side edge of a screen (the whole desktop across all monitors). PCs sit to the left
-/// and right only.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// An edge of a screen (the whole desktop across all monitors). PCs sit in a row to the
+/// left and right, and in a column above and below.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
     Left,
     Right,
+    Top,
+    Bottom,
 }
 
 impl Edge {
     /// The edge facing back across the gap: leaving through the right edge means
-    /// arriving through the other screen's left edge.
+    /// arriving through the other screen's left edge, the top edge the other's bottom.
     pub fn opposite(self) -> Edge {
         match self {
             Edge::Left => Edge::Right,
             Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
         }
     }
 
-    /// -1 for left, +1 for right: the step along the row of PCs.
+    /// -1 for left and top, +1 for right and bottom: the step along the row (or column).
     pub fn dir(self) -> i32 {
         match self {
-            Edge::Left => -1,
-            Edge::Right => 1,
+            Edge::Left | Edge::Top => -1,
+            Edge::Right | Edge::Bottom => 1,
+        }
+    }
+
+    /// Top or bottom: a step along the column of PCs above and below.
+    pub fn vertical(self) -> bool {
+        matches!(self, Edge::Top | Edge::Bottom)
+    }
+
+    /// The edge a step of `dir` (-1 or +1) goes through, in the row or the column.
+    pub fn toward(vertical: bool, dir: i32) -> Edge {
+        match (vertical, dir < 0) {
+            (false, true) => Edge::Left,
+            (false, false) => Edge::Right,
+            (true, true) => Edge::Top,
+            (true, false) => Edge::Bottom,
         }
     }
 }
@@ -251,9 +282,25 @@ mod tests {
         assert!(matches!(serde_json::from_str::<Msg>(overflow), Ok(Msg::Overflow { vertical: true, .. })));
         let sent = serde_json::to_string(&Msg::Overflow { dir: 1, y: 0.5, vertical: false }).unwrap();
         assert!(!sent.contains("vertical"));
+        let up = serde_json::to_string(&Msg::Overflow { dir: -1, y: 0.5, vertical: true }).unwrap();
+        assert!(up.contains(r#""vertical":true"#));
+        let enter = serde_json::to_string(&Msg::Enter { edge: super::Edge::Bottom, y: 0.25 }).unwrap();
+        assert_eq!(enter, r#"{"t":"enter","edge":"bottom","y":0.25}"#);
         let admin = serde_json::to_string(&Msg::AdminWindow { keys: 3 }).unwrap();
         assert_eq!(admin, r#"{"t":"admin_window","keys":3}"#);
         // A message this version doesn't know is skipped, not an error for the link.
         assert!(serde_json::from_str::<Msg>(r#"{"t":"something_new"}"#).is_err());
+    }
+
+    /// Every edge leads back the way it came, in the row and in the column.
+    #[test]
+    fn edges_lead_both_ways() {
+        use super::Edge;
+        for e in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            assert_eq!(Edge::toward(e.vertical(), e.dir()), e);
+            assert_eq!(e.opposite().opposite(), e);
+            assert_eq!(e.opposite().dir(), -e.dir());
+            assert_eq!(e.opposite().vertical(), e.vertical());
+        }
     }
 }

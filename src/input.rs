@@ -278,6 +278,10 @@ mod real {
     /// are installed then even with sharing off, so local input can always take it back.
     static BEING_CONTROLLED: AtomicBool = AtomicBool::new(false);
     static EDGE_DELAY: AtomicBool = AtomicBool::new(false);
+    /// A PC sits above (and below) this one: only then do the top and bottom edges
+    /// switch, so an auto-hidden taskbar or a window snapped to the top keeps working.
+    static EDGE_TOP: AtomicBool = AtomicBool::new(false);
+    static EDGE_BOTTOM: AtomicBool = AtomicBool::new(false);
     /// The window that had the keyboard before control moved away; it gets it back.
     static PREVIOUS_FOREGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -308,6 +312,12 @@ mod real {
         EDGE_DELAY.store(on, SeqCst);
     }
 
+    /// Controller: whether a PC sits above and below this one (see [`EDGE_TOP`]).
+    pub fn set_vertical_edges(top: bool, bottom: bool) {
+        EDGE_TOP.store(top, SeqCst);
+        EDGE_BOTTOM.store(bottom, SeqCst);
+    }
+
     /// Controller: send this PC's input to another PC from now on.
     pub fn capture() {
         CAPTURED.store(true, SeqCst);
@@ -320,6 +330,8 @@ mod real {
         let (side, y) = match place {
             Some((Edge::Left, y)) => (1, y),
             Some((Edge::Right, y)) => (2, y),
+            Some((Edge::Top, y)) => (3, y),
+            Some((Edge::Bottom, y)) => (4, y),
             None => (0, 0.0),
         };
         post(Job::Release(side, (y.clamp(0.0, 1.0) * 1_000_000.0) as isize));
@@ -613,8 +625,14 @@ mod real {
         if side != 0 {
             let (l, t, w, h) = desktop();
             let along = y as f32 / 1_000_000.0;
-            let x = if side == 1 { l + 1 } else { l + w - 2 };
-            SetCursorPos(x, t + (along * (h - 1) as f32) as i32);
+            let across = l + (along * (w - 1) as f32) as i32;
+            let down = t + (along * (h - 1) as f32) as i32;
+            match side {
+                1 => SetCursorPos(l + 1, down),
+                2 => SetCursorPos(l + w - 2, down),
+                3 => SetCursorPos(across, t + 1),
+                _ => SetCursorPos(across, t + h - 2),
+            };
         }
         HOOKS.with(|h| h.borrow_mut().cooldown = Some(Instant::now() + COOLDOWN));
     }
@@ -748,12 +766,17 @@ mod real {
         fn check_edge(&mut self, pt: POINT) {
             let (l, t, w, h) = desktop();
             let near_y_end = pt.y <= t + CORNER || pt.y >= t + h - 1 - CORNER;
-            // Which side edge, if any (PCs sit left and right only). Corners never
-            // switch, so their buttons stay usable.
+            let near_x_end = pt.x <= l + CORNER || pt.x >= l + w - 1 - CORNER;
+            // Which edge, if any. Top and bottom only with a PC there; corners never
+            // switch, so their buttons (Start, Show desktop) stay usable.
             let edge = if pt.x <= l && !near_y_end {
                 Some(Edge::Left)
             } else if pt.x >= l + w - 1 && !near_y_end {
                 Some(Edge::Right)
+            } else if pt.y <= t && !near_x_end && EDGE_TOP.load(SeqCst) {
+                Some(Edge::Top)
+            } else if pt.y >= t + h - 1 && !near_x_end && EDGE_BOTTOM.load(SeqCst) {
+                Some(Edge::Bottom)
             } else {
                 None
             };
@@ -785,8 +808,8 @@ mod real {
                     self.cooldown = Some(now + BLOCKED_COOLDOWN);
                     return;
                 }
-                // The position down that edge, 0..1.
-                let along = (pt.y - t) as f32 / (h - 1) as f32;
+                // The position along that edge, 0..1 (down a side edge, across top or bottom).
+                let along = if edge.vertical() { (pt.x - l) as f32 / (w - 1) as f32 } else { (pt.y - t) as f32 / (h - 1) as f32 };
                 send(Local::EdgePush { edge, y: along.clamp(0.0, 1.0) });
                 self.edge_since = None;
                 self.cooldown = Some(now + COOLDOWN);
@@ -885,11 +908,13 @@ mod real {
         inject_release_all();
         let (l, t, w, h) = desktop();
         let along = along.clamp(0.0, 1.0) as f64;
-        let x = match edge {
-            Edge::Left => l as f64 + 1.0,
-            Edge::Right => (l + w) as f64 - 2.0,
+        let (across, down) = (l as f64 + along * (w - 1) as f64, t as f64 + along * (h - 1) as f64);
+        let (x, y) = match edge {
+            Edge::Left => (l as f64 + 1.0, down),
+            Edge::Right => ((l + w) as f64 - 2.0, down),
+            Edge::Top => (across, t as f64 + 1.0),
+            Edge::Bottom => (across, (t + h) as f64 - 2.0),
         };
-        let y = t as f64 + along * (h - 1) as f64;
         *target() = Some(Target {
             x,
             y,
@@ -901,8 +926,8 @@ mod real {
         move_to(x, y);
     }
 
-    /// Move by a delta. Returns the side edge pushed past, if any, and the position down
-    /// it. The top and bottom edges lead nowhere: the cursor just stops there.
+    /// Move by a delta. Returns the edge pushed past, if any, and the position along it.
+    /// The controller decides where that leads (a top or bottom edge, often nowhere).
     pub fn inject_move(dx: i32, dy: i32) -> Option<(Edge, f32)> {
         let (l, t, w, h) = desktop();
         let mut guard = target();
@@ -914,6 +939,10 @@ mod real {
             Some(Edge::Left)
         } else if tg.x > max_x {
             Some(Edge::Right)
+        } else if tg.y < min_y {
+            Some(Edge::Top)
+        } else if tg.y > max_y {
+            Some(Edge::Bottom)
         } else {
             None
         };
@@ -922,7 +951,10 @@ mod real {
         let (x, y) = (tg.x, tg.y);
         drop(guard);
         move_to(x, y);
-        over.map(|edge| (edge, ((y - min_y) / (h - 1) as f64) as f32))
+        over.map(|edge| {
+            let along = if edge.vertical() { (x - min_x) / (w - 1) as f64 } else { (y - min_y) / (h - 1) as f64 };
+            (edge, along as f32)
+        })
     }
 
     pub fn inject_button(b: u8, down: bool) -> Landed {
@@ -1097,6 +1129,7 @@ mod stub {
     }
     pub fn set_enabled(_on: bool) {}
     pub fn set_edge_delay(_on: bool) {}
+    pub fn set_vertical_edges(_top: bool, _bottom: bool) {}
     pub fn capture() {}
     pub fn release(_place: Option<(Edge, f32)>) {}
     pub fn set_controlled(_on: bool) {}

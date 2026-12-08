@@ -3,6 +3,25 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [Unreleased]
+
+### Added
+- PCs can sit above and below this one, not just left and right. Choose Above or Below in
+  a PC's menu in Other PCs, and the mouse crosses through the top or bottom edge of the
+  screen. Each side can hold several PCs in a line, one beyond the other.
+- The Screen layout card keeps its size: it shows the PC next to this one on the left and
+  right as before, and a small hint names what else is placed ("1 above · +1 left").
+  Hover the card to see the whole layout; when it's bigger than the pop-out, it glides
+  with the mouse. With nothing more placed, the card is just the row, as before.
+
+### Changed
+- Connections between PCs use post-quantum key exchange (X25519MLKEM768, through the
+  aws-lc-rs library), so traffic recorded today stays private even against future quantum
+  computers. A PC still on 0.12 or older connects as before (X25519).
+- The top and bottom edges switch PCs only when a PC is placed there, so an auto-hidden
+  taskbar and windows snapped to the top keep working. A PC placed above or below needs
+  HomeKVM 0.13 or later; its menu says so for an older one.
+
 ## [0.12.1]
 
 ### Fixed

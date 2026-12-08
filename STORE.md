@@ -144,8 +144,8 @@ contents travel between the user's own paired PCs), privacy policy
 
 **Description:**
 > HomeKVM lets you use one keyboard and mouse across several Windows PCs on your home
-> network, like a software KVM switch. Move the mouse past the left or right edge of the
-> screen and it continues on the PC placed there.
+> network, like a software KVM switch. Move the mouse past an edge of the screen and it
+> continues on the PC placed there: left, right, above or below.
 >
 > - One shared clipboard: copy text, screenshots or files on one PC and paste on another.
 >   Files only transfer when you paste.

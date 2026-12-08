@@ -282,6 +282,8 @@ unsafe fn show_menu(owner: HWND, shared: &Shared) -> u32 {
             let side = match layout.side_of(&p.id) {
                 Side::Left => "left",
                 Side::Right => "right",
+                Side::Above => "above",
+                Side::Below => "below",
                 Side::NotPlaced => "not placed",
             };
             let (dot, side) = if p.connected {
