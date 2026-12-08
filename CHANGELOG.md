@@ -3,7 +3,7 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
-## [Unreleased]
+## [0.12.1]
 
 ### Fixed
 - The administrator-window notice didn't show for the On-Screen Keyboard, or for other
