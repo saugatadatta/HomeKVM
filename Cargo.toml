@@ -38,12 +38,12 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "io-u
 toml = "1.2"
 tray-icon = "0.28"
 # COM objects for pasting files (IDataObject, IStream); see vfiles.rs.
-windows-core = "0.62"
+windows-core = "0.101"
 # IVectorView and the async operations of the Store and startup task APIs live in these
 # since windows 0.62.
-windows-collections = "0.3"
-windows-future = "0.3"
-windows = { version = "0.62", features = [
+windows-collections = "0.101"
+windows-future = "0.101"
+windows = { version = "0.101", features = [
     "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
@@ -61,7 +61,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
