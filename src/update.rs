@@ -76,6 +76,13 @@ pub fn start(shared: Arc<Shared>, redraw: Arc<dyn Fn() + Send + Sync>) {
             if std::env::var_os("HOMEKVM_UPDATE_DEMO").is_some() {
                 return simulate_steps(set);
             }
+            // The Store screenshot mode (HOMEKVM_DEMO=store…, see ui.rs): the panel stays
+            // as a fresh copy shows it, with "Check now", instead of why a dev build
+            // doesn't update itself.
+            #[cfg(debug_assertions)]
+            if std::env::var("HOMEKVM_DEMO").is_ok_and(|m| m.starts_with("store")) {
+                return;
+            }
             if packaged {
                 store::run(set)
             } else if let Some(why) = github_updates_off() {
