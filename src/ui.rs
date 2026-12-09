@@ -192,6 +192,9 @@ pub struct App {
     right_natural: f32,
     /// First row shown in the Other PCs list.
     first_peer: usize,
+    /// The height a pairing request or notice took at the top of the Other PCs list last
+    /// frame. It's drawn in the list's room, so the room only grows if it can't fit.
+    list_top: f32,
     /// The full screen layout, popped out over its card while the mouse is on it.
     map: MapState,
 }
@@ -277,6 +280,7 @@ impl App {
             left_natural: 0.0,
             right_natural: 0.0,
             first_peer: 0,
+            list_top: 0.0,
             map: MapState::default(),
         }
     }
@@ -637,7 +641,20 @@ impl App {
 
     fn this_pc_card(&mut self, ui: &mut Ui) {
         let suggested = self.attached.suggests_sharing();
-        card(ui, I_LAPTOP, "This PC", |_| {}, |ui| {
+        // Who's using this PC goes on the title line, so the card keeps its height.
+        let used_by = self.view.controlled_by.clone();
+        let right = |ui: &mut Ui| {
+            let Some(name) = used_by else { return };
+            let p = pal(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::Label::new(RichText::new(format!("{name} is using this PC")).size(11.0).color(p.tx2)).truncate())
+                    .on_hover_text("Move this PC's mouse to take it back.");
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, p.wa);
+            });
+        };
+        card(ui, I_LAPTOP, "This PC", right, |ui| {
             let p = pal(ui);
             let w = ui.available_width();
             ui.allocate_ui_with_layout(Vec2::new(w, CONTROL_HEIGHT), Layout::left_to_right(Align::Center), |ui| {
@@ -669,11 +686,6 @@ impl App {
             if self.cfg.share_input.is_some() && link_button(ui, "Use the suggestion").clicked() {
                 self.cfg.share_input = None;
             }
-            if let Some(name) = &self.view.controlled_by {
-                ui.label(
-                    RichText::new(format!("{name} is using this PC. Move this PC's mouse to take it back.")).size(12.0).color(p.tx2),
-                );
-            }
         });
     }
 
@@ -700,36 +712,53 @@ impl App {
         };
         card(ui, I_DEVICES, "Other PCs", right, |ui| {
             let p = pal(ui);
+            // The room under the title never depends on how many PCs there are, or on a
+            // pairing request or a notice, so the window keeps its size: those sit at the
+            // top of the room, and the rows take what's left, then a note in the room
+            // under them. With more PCs than fit, the rows take all of it between an up
+            // and a down arrow, which scroll them (as does the mouse wheel).
+            let step = ROW_HEIGHT + ROW_GAP;
+            let wanted_rows = count.clamp(1, MIN_ROWS);
+            let space = (wanted_rows as f32 * step - ROW_GAP + FILLER).max(self.list_top) + extra;
+            let width = ui.available_width();
+            let (room, _) = ui.allocate_exact_size(Vec2::new(width, space), Sense::hover());
+
+            let mut top_ui = ui.new_child(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
+            top_ui.set_clip_rect(room.intersect(ui.clip_rect()));
+            let mut on_top = true;
             if let Some(pairing) = &view.pairing {
-                self.pairing_box(ui, pairing);
+                self.pairing_box(&mut top_ui, pairing);
             } else if let Some(id) = &view.connecting {
                 let name = view.peer(id).map(|p| p.name.as_str()).unwrap_or("the other PC");
-                ui.label(RichText::new(format!("Connecting to {name}…")).color(p.tx2));
+                top_ui.label(RichText::new(format!("Connecting to {name}…")).color(p.tx2));
+            } else {
+                on_top = view.notice.is_some();
             }
             if let Some(notice) = &view.notice {
-                ui.horizontal_wrapped(|ui| {
+                top_ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(notice).size(12.0).color(p.wa));
                     if link_button(ui, "Dismiss").clicked() {
                         self.net.send(Cmd::ClearNotice);
                     }
                 });
             }
+            let height = if on_top { top_ui.min_rect().height() } else { 0.0 };
+            if (height - self.list_top).abs() > 0.5 {
+                self.list_top = height;
+                ui.ctx().request_repaint();
+            }
+            let top = if on_top { height + ROW_GAP } else { 0.0 };
 
-            // The rows, then a note in the room that's left. With more PCs than fit, the
-            // rows take all the room between an up and a down arrow, which scroll them (as
-            // does the mouse wheel). The room never depends on how many PCs there are, so
-            // the window keeps its size.
-            let step = ROW_HEIGHT + ROW_GAP;
-            let wanted_rows = count.clamp(1, MIN_ROWS);
-            let space = wanted_rows as f32 * step - ROW_GAP + FILLER + extra;
-            let width = ui.available_width();
-            let (area, _) = ui.allocate_exact_size(Vec2::new(width, space), Sense::hover());
-
+            let area = Rect::from_min_max(Pos2::new(room.left(), (room.top() + top).min(room.bottom())), room.max);
+            let space = area.height();
             let with_note = ((space - FILLER + ROW_GAP) / step).floor().max(0.0) as usize;
             // How many whole rows fit in the room.
             let fits = (((space + ROW_GAP) / step).floor().max(1.0)) as usize;
-            let scrolls = count > with_note && count > fits;
-            let (shown, up, down) = if !scrolls {
+            let scrolls = space >= ROW_HEIGHT && count > with_note && count > fits;
+            let (shown, up, down) = if space < ROW_HEIGHT {
+                // A pairing request took the room: no rows under it.
+                (0, false, false)
+            } else if !scrolls {
                 self.first_peer = 0;
                 (count, false, false)
             } else {
@@ -813,9 +842,15 @@ impl App {
             .inner_margin(Margin::same(12 - BORDER))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let title = format!("Pairing with {}", pairing.name);
-                ui.label(RichText::new(title).font(semibold(13.0)).color(p.tx));
-                ui.label(RichText::new(format!("ID {}", pairing.short_id)).size(11.0).monospace().color(p.tx3));
+                // The name and the ID share a line, so the box fits in the list's room.
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(w, 18.0), Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(pairing.short_id.as_str()).size(11.0).monospace().color(p.tx3));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = RichText::new(format!("Pairing with {}", pairing.name)).font(semibold(13.0)).color(p.tx);
+                        ui.add(egui::Label::new(title).truncate()).on_hover_text(format!("{} · ID {}", pairing.name, pairing.short_id));
+                    });
+                });
                 // "Codes match" works only after the code has been on screen for a moment,
                 // so a click meant for something else can't trust a PC by accident.
                 let shown_for = match (&pairing.code, &self.code_shown) {
@@ -862,7 +897,6 @@ impl App {
                     }
                 });
             });
-        ui.add_space(4.0);
     }
 
     /// One PC in the list: a device tile with a status dot, the name and status, and its
@@ -1199,8 +1233,9 @@ pub fn apply_settings(cfg: &Config, attached: &Attached) {
 
 /// Dev builds only: HOMEKVM_DEMO=store shows sample PCs, settings and diagnostics
 /// everywhere, for Microsoft Store screenshots (no real names or addresses);
-/// HOMEKVM_DEMO=store-pair adds a pairing request, HOMEKVM_DEMO=store-many more PCs than
-/// fit in the list (store-many-N: N PCs). Release builds don't contain it.
+/// HOMEKVM_DEMO=store-pair adds a pairing request (store-pair-one: with only that PC
+/// found), HOMEKVM_DEMO=store-used shows another PC
+/// using this one, HOMEKVM_DEMO=store-many more PCs than fit in the list (store-many-N: N PCs). Release builds don't contain it.
 fn store_demo() -> bool {
     demo::on()
 }
@@ -1253,10 +1288,14 @@ mod demo {
                 peers.push(pc(name, false, &format!("192.168.1.{}", 50 + n)));
             }
         }
+        // store-one and store-pair-one: only Media PC is found.
+        if mode() == "store-one" || mode() == "store-pair-one" {
+            peers.retain(|p| p.name == "Media PC");
+        }
         NetView {
             my_id: "7F3A…C21B".into(),
             peers,
-            pairing: (mode() == "store-pair").then(|| PairingView {
+            pairing: mode().starts_with("store-pair").then(|| PairingView {
                 id: "Media PC".into(),
                 name: "Media PC".into(),
                 short_id: "4E1D 92A7 0C3B F658".into(),
@@ -1264,6 +1303,9 @@ mod demo {
                 incoming: true,
                 confirmed: false,
             }),
+            // store-used: Office PC is using this PC.
+            controlled_by: (mode() == "store-used").then(|| "Office PC".into()),
+            controlled_by_id: (mode() == "store-used").then(|| "Office PC".into()),
             ..Default::default()
         }
     }

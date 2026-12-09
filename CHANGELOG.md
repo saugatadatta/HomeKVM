@@ -3,6 +3,14 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [0.13.1]
+
+### Fixed
+- A pairing request no longer makes the window taller: it sits at the top of the Other
+  PCs list, and the list scrolls under it.
+- The window no longer changes size while another PC is using this one: "… is using
+  this PC" is on the This PC card's title line now (hover it for how to take it back).
+
 ## [0.13.0]
 
 ### Added
