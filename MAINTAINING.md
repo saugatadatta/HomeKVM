@@ -5,6 +5,142 @@ and how to keep it all working. It's written so that someone new can take over. 
 of two parts have their own pages: [SIGNING.md](SIGNING.md) (code signing and the update
 key) and [STORE.md](STORE.md) (the Store listing and its one-time setup).
 
+## Where to start
+
+| File | What's in it |
+|---|---|
+| [README.md](README.md) | What HomeKVM does, for users: features, privacy, installing. |
+| **MAINTAINING.md** (this page) | Building on your own PC, the code, releases, the pipeline, upkeep. |
+| [PLAN.md](PLAN.md) | Design notes: why things work the way they do (pairing, layout, clipboard, files). |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version; each release's notes come from here. |
+| [SIGNING.md](SIGNING.md) | Code signing (SignPath) and the update signing key. |
+| [STORE.md](STORE.md) | The Microsoft Store listing text and its one-time setup. |
+| [SECURITY.md](SECURITY.md) | How to report a security problem. |
+
+A first day: read this page down to "Making a release", build and run two copies on one PC
+(below), then read PLAN.md.
+
+## Building and testing on your own PC
+
+### What you need
+
+- **Windows 10 or 11** (HomeKVM is Windows only).
+- **Rust**, through [rustup](https://rustup.rs). Use the version in `RUST_VERSION` at the top
+  of [`build.yml`](.github/workflows/build.yml), so your clippy warnings match CI's:
+  `rustup toolchain install <version>` and `rustup default <version>`.
+- **A C compiler**, because aws-lc-rs (the TLS library's cryptography) compiles C code during
+  the build. Either:
+  - the **MSVC** toolchain (`x86_64-pc-windows-msvc`, rustup's default and what CI uses):
+    install Visual Studio Build Tools with "Desktop development with C++"; or
+  - the **GNU** toolchain (`x86_64-pc-windows-gnu`): install WinLibs
+    (`winget install BrechtSanders.WinLibs.POSIX.MSVCRT`) and make sure its `bin` folder is
+    on `PATH`. It also gives Rust the `dlltool` it needs. The linker warning
+    ".rsrc merge failure: multiple non-default manifests" on test builds is harmless.
+
+  If aws-lc-sys still won't build, its Windows requirements are at
+  <https://aws.github.io/aws-lc-rs/requirements/windows.html>.
+- **git**, and the GitHub CLI **`gh`** for releases and Dependabot pull requests.
+- Python with Pillow only if you want to view window pictures as PNG (below).
+
+### The commands CI runs
+
+Run these before you push; CI runs the first three with `--locked` and fails on any
+warning:
+
+```powershell
+cargo clippy --all-targets -- -D warnings
+```
+```powershell
+cargo test
+```
+```powershell
+cargo build --release
+```
+Also lint the build without keyboard and mouse sharing, which leaves out the input hooks:
+```powershell
+cargo clippy --all-targets --no-default-features -- -D warnings
+```
+
+There is no rustfmt check in CI.
+
+### Running it
+
+- `cargo run` starts a development build. Development builds never register themselves to
+  start at sign-in and never install updates.
+- **Two copies on one PC:** set `HOMEKVM_PROFILE=b` for a second, fully separate copy (its own
+  settings, identity, paired PCs and tray icon), then pair the two. This tests pairing,
+  the clipboard and files without a second PC. Keyboard and mouse sharing needs two real
+  PCs.
+- Settings live in `%APPDATA%\HomeKVM` (`HomeKVM-b` for profile b), files that stay on
+  the PC in `%LOCALAPPDATA%\HomeKVM`. Delete a profile's folders to start it fresh.
+- **Antivirus:** HomeKVM installs global keyboard and mouse hooks and replays input, which
+  is what keyloggers do too, so an antivirus may flag an unsigned build made on your own PC.
+  For trying a change on real PCs, prefer the exe from the Build run's artifacts.
+
+### Drawing the window without running it
+
+`window_picture` (an ignored test in `src/ui.rs`) draws the window with sample PCs into a
+PPM picture, without a window, network or hooks. Use it to check a UI change, or to
+compare before and after a UI library update:
+
+```powershell
+$env:HOMEKVM_DEMO="store"; $env:HOMEKVM_THEME="dark"; $env:HOMEKVM_SNAPSHOT="target\dark.ppm"; cargo test window_picture -- --ignored
+```
+
+- `HOMEKVM_DEMO`: `store` (sample PCs), `store-pair` (a pairing request), `store-pair-one`
+  (the same, with only that PC found), `store-one` (one PC), `store-used` (another PC is
+  using this one), `store-layout` (PCs on every side, for the layout pop-out),
+  `store-many` / `store-many-N` (more PCs than fit in the list).
+- `HOMEKVM_THEME`: `dark` or `light`. `HOMEKVM_SCROLL=n` starts the list n rows down.
+  `HOMEKVM_HOVER=x,y` puts the mouse there (in points), for tooltips and the layout pop-out.
+- Convert to PNG with Pillow: `python -c "from PIL import Image; Image.open('target/dark.ppm').save('dark.png')"`.
+
+`HOMEKVM_DEMO` also works with `cargo run`, which is how the Store screenshots in
+`docs/store` were made. Release builds don't contain any of the demo code.
+
+## The code
+
+One crate, one exe. The main pieces, in [`src`](src):
+
+| File | What it does |
+|---|---|
+| `main.rs` | Start-up: single instance, the threads, the window. |
+| `ui.rs` | The main window (egui): two fixed columns, no scrolling; the window's height follows its content. Also the demo data and `window_picture`. |
+| `tray.rs`, `menu_icons.rs`, `icon.rs`, `icon_art.rs` | The tray icon and its self-drawn menu; the app icon, drawn in code (also used by `build.rs`). |
+| `net.rs` | Finding PCs (mDNS), pairing, connections (QUIC on UDP 47820), and who controls whom. |
+| `proto.rs` | The messages between PCs (length + JSON) and the protocol version numbers. |
+| `tls.rs`, `identity.rs` | Mutual TLS with pinned self-signed certificates; this PC's key and ID. |
+| `input.rs` | Keyboard and mouse: the hooks on the sharing PC, the screen edges, replaying input on the controlled PC (feature `input`). |
+| `clipboard.rs`, `files.rs`, `vfiles.rs` | The shared clipboard; saving HomeKVM's own files; pasting files copied on another PC. |
+| `config.rs`, `peers.rs`, `profile.rs` | Settings and the screen layout, trusted PCs, where files live. |
+| `state.rs` | What the network side shows the window (`NetView`, `PeerView`). |
+| `update.rs`, `update_message.rs` | Updates from GitHub Releases (signature checked) or the Store. |
+| `autostart.rs`, `devices.rs`, `notice.rs`, `activity.rs`, `win.rs` | Start at sign-in, attached keyboards and mice, the administrator-window notice, Diagnostics, Win32 helpers. |
+
+Other folders: `examples/` (Store images, icon PNGs), `packaging/` (the Store package
+manifest), `tools/` (`make-msix.ps1` builds the Store package, `update-sign` signs
+updates, `store-screenshot.ps1` and `store-images.py` make the Store screenshots; see
+STORE.md), `assets/` (fonts), `docs/store/` (Store screenshots).
+
+### Older versions on the network
+
+PCs update at different times, so every version must keep working with older ones. The
+rules, in `proto.rs`:
+
+- Each PC sends its protocol version in `Hello`. `VERSION` goes up by one whenever a
+  message or field is added that an older PC would get wrong.
+- A feature that needs the other PC to understand something new gets its own constant
+  (like `PAIRING` = 2, `ABOVE_BELOW` = 3), and the code checks the peer's version against it
+  before using the feature. The window says when a PC is too old for something.
+- Older PCs skip messages they don't know, and ignore fields they don't know. A new field
+  should be optional (`#[serde(default)]`), and left out when it has its default
+  (`skip_serializing_if`), so older PCs see exactly what they saw before.
+- The TLS key exchange works the same way: a new PC offers X25519MLKEM768 first and X25519
+  second, so an older PC still connects (`tls.rs` tests both directions).
+
+Before a release that changes the protocol, try it between the new version and the
+previous one.
+
 ## The pipeline at a glance
 
 ```
@@ -17,6 +153,13 @@ push a tag v1.2.3 ──► Build: build + sign-tool
 
 Everything runs on GitHub Actions. Nobody builds a release on their own PC, and no release
 file is ever uploaded by hand.
+
+**Why every release builds twice.** A release is a push to `main` and then a tag on that
+commit, and each starts a Build run. The run for `main` only checks the commit (lint, tests,
+a test exe) and publishes nothing. The run for the tag builds again from scratch and then
+publishes. The released exe comes from the run the tag started, so the build-provenance
+attestation ties the release to that tag, and no files pass between runs. Waiting for
+the `main` run first means a tag only ever goes on a commit that already passed.
 
 ## Workflows
 
@@ -166,8 +309,22 @@ release goes wrong, fix it and release the next patch version.
 
 - **Dependabot pull requests (weekly).** CI doesn't run on pull requests by itself. Start it
   on the PR's branch with `gh workflow run build.yml --ref <branch>`, or Actions → Build →
-  Run workflow. For an action update, check that the pinned commit really is the tag it
-  names. For a crate with a breaking change, update the code in its own commit.
+  Run workflow. Or try it locally: `gh pr checkout <number>`, then the commands under "The
+  commands CI runs". For an action update, check that the pinned commit really is the tag
+  it names. For a crate with a breaking change, update the code in its own commit.
+  - **Crates that move together.** `windows`, `windows-core`, `windows-future` and
+    `windows-collections` must be on matching versions, but Dependabot opens one pull
+    request each, and none of them builds alone. Apply them together in one commit (raise
+    all four in `Cargo.toml`, run `cargo check`), then close the pull requests.
+    `windows-sys` is separate and can move on its own. `.github/dependabot.yml` can hold
+    back a crate (`ignore`); say why in a comment there, and remove the rule when the reason
+    is gone.
+  - **rustls and its crypto provider.** HomeKVM uses rustls on aws-lc-rs (`tls.rs` sets the
+    key exchange groups itself). A rustls update that changes the provider's API or its
+    defaults needs `tls.rs` and its tests checked, including the old-and-new handshake
+    test.
+  - **eframe and egui.** A UI library update can change spacing and sizes. Draw the window
+    before and after (`window_picture`, above) and compare.
 - **The Rust version.** Change `RUST_VERSION` in `build.yml` on purpose, in its own commit,
   and fix any new clippy warnings.
 - **The Partner Center key (every two years).** Key reminder opens an issue a month before

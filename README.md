@@ -39,6 +39,38 @@ idea with less to set up and less to go wrong:
 
 See [PLAN.md](PLAN.md) for the design notes.
 
+## How it compares
+
+Checked in December 2026 against each project's own documentation and source:
+HomeKVM 0.13.1, Mouse Without Borders in PowerToys 0.102, Deskflow 1.27 and lan-mouse 0.11.
+
+| | HomeKVM | Mouse Without Borders | Deskflow | lan-mouse |
+|---|---|---|---|---|
+| **Runs on** | Windows 10 (1809+) and 11 | Windows 10 (2004+) and 11 | Windows, macOS, Linux (X11 and Wayland), BSD | Windows, macOS, Linux (Wayland; X11 can only be controlled) |
+| **Comes as** | One portable exe, or the Microsoft Store | Part of PowerToys | Installers, Flathub, Homebrew, Linux packages | winget, Linux packages, cargo |
+| **Roles** | Any PC can share or be controlled | Any PC can share or be controlled | One server, the others clients | No server role |
+| **Finding PCs** | Automatic on the local network | Type the other PC's name | Enter the server's address | Enter a host name or IP |
+| **First trust** | Click Pair on both, compare a 6-digit code | Type a 16-character key on each PC | Accept the certificate fingerprint | Authorize the sender's certificate fingerprint |
+| **Encryption** | TLS 1.3 in QUIC, pinned certificates, post-quantum key exchange (X25519MLKEM768) | AES-256 with a key made from the shared key; no TLS | TLS 1.2 or later, fingerprints checked (on by default) | DTLS |
+| **Network** | UDP 47820 when free (QUIC) | TCP 15100–15101 | TCP 24800 | UDP 4242 |
+| **Layout** | Left, right, above and below, several PCs on each side | Up to 4 PCs, one row or 2×2 | Neighbours set for each screen edge | Left, right, top and bottom |
+| **Clipboard** | Text and images; copies a password manager marks private are never sent | Text, rich text, images | Text, HTML, images (3 MiB by default) | Not yet (on its roadmap) |
+| **Files** | Copy and paste many files and folders; big copies stream straight into the folder; the internet mark is kept | One file at a time, up to 100 MB | None (drag and drop was removed in 1.22) | None |
+| **Admin windows and lock screen** | Not while HomeKVM runs as you (Windows blocks it); it says so. Running it as administrator reaches admin windows | An optional service, running as System, reaches both | The installed Windows version runs as a service by default | Not documented |
+| **License** | MIT | MIT | GPL-2.0 | GPL-3.0 |
+
+Pick something else if you need macOS or Linux (Deskflow or lan-mouse), or the lock screen
+and admin windows without running as administrator (Mouse Without Borders' service). Input
+Leap, a fork of Barrier, was archived in July 2026. Spotted a mistake?
+[Open an issue](https://github.com/saugatadatta/HomeKVM/issues).
+
+Sources: [Mouse Without Borders](https://learn.microsoft.com/windows/powertoys/mouse-without-borders)
+([source](https://github.com/microsoft/PowerToys/tree/main/src/modules/MouseWithoutBorders)),
+[Deskflow](https://github.com/deskflow/deskflow) ([releases](https://github.com/deskflow/deskflow/releases),
+[protocol](https://deskflow.github.io/deskflow/protocol_reference.html)),
+[lan-mouse](https://github.com/feschber/lan-mouse),
+[Input Leap](https://github.com/input-leap/input-leap).
+
 ## Screenshots
 Pairing: click Pair on both PCs; both show the same 6-digit code, and you trust it on each.
 
@@ -184,7 +216,10 @@ Nothing is recorded: there's no keystroke history, log or file. Builds made with
 To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Build (Windows)
-Needs Rust. With the GNU toolchain (`x86_64-pc-windows-gnu`), MinGW-w64 binutils must also be
+Needs Rust and a C compiler (the cryptography library compiles C code). With the MSVC
+toolchain, rustup's default, that's Visual Studio Build Tools with "Desktop development with
+C++". [MAINTAINING.md](MAINTAINING.md#building-and-testing-on-your-own-pc) has the details,
+the checks CI runs and how to test without two PCs. With the GNU toolchain (`x86_64-pc-windows-gnu`), MinGW-w64 binutils must also be
 on `PATH` (`winget install BrechtSanders.WinLibs.POSIX.MSVCRT`), because Rust's bundled
 `dlltool` can't build import libraries on its own.
 ```powershell
