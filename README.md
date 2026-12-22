@@ -50,7 +50,7 @@ HomeKVM 0.13.1, Mouse Without Borders in PowerToys 0.102, Deskflow 1.27 and lan-
 | **Comes as** | One portable exe, or the Microsoft Store | Part of PowerToys | Installers, Flathub, Homebrew, Linux packages | winget, Linux packages, cargo |
 | **Roles** | Any PC can share or be controlled | Any PC can share or be controlled | One server, the others clients | No server role |
 | **Finding PCs** | Automatic on the local network | Type the other PC's name | Enter the server's address | Enter a host name or IP |
-| **First trust** | Click Pair on both, compare a 6-digit code | Type a 16-character key on each PC | Accept the certificate fingerprint | Authorize the sender's certificate fingerprint |
+| **First trust** | Click Pair on both, compare a 6-digit code | One PC makes a 16-character key; type it on the other | Accept the certificate fingerprint | Authorize the sender's certificate fingerprint |
 | **Encryption** | TLS 1.3 in QUIC, pinned certificates, post-quantum key exchange (X25519MLKEM768) | AES-256 with a key made from the shared key; no TLS | TLS 1.2 or later, fingerprints checked (on by default) | DTLS |
 | **Network** | UDP 47820 when free (QUIC) | TCP 15100–15101 | TCP 24800 | UDP 4242 |
 | **Layout** | Left, right, above and below, several PCs on each side | Up to 4 PCs, one row or 2×2 | Neighbours set for each screen edge | Left, right, top and bottom |
