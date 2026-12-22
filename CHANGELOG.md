@@ -3,6 +3,15 @@
 What changed in each HomeKVM version. Every release on GitHub shows its section from
 this file, and a release build stops if the new version has no section here yet.
 
+## [0.13.2]
+
+### Changed
+- Newer libraries: Windows API bindings (windows 0.101), encryption (rustls 0.23.49),
+  finding PCs on the network (mdns-sd 0.23), tokio 1.54.2, serde 1.0.230, serde_json
+  1.0.157 and rcgen 0.14.12.
+- The first connection message now carries both the post-quantum and the classic key
+  share, so a PC on an older HomeKVM agrees on X25519 without an extra round trip.
+
 ## [0.13.1]
 
 ### Fixed
